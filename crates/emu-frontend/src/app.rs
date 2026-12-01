@@ -13,6 +13,8 @@ use crate::audio::AudioOutput;
 use crate::config::{AppConfig, ControlButton, DmgPalette, TextureFilter, VideoScale};
 use crate::game_state;
 
+mod big_picture;
+
 const BG_CANVAS: Color32 = Color32::from_rgb(0x13, 0x15, 0x18);
 const BG_PANEL: Color32 = Color32::from_rgb(0x18, 0x1B, 0x20);
 const BG_CARD: Color32 = Color32::from_rgb(0x1F, 0x23, 0x2A);
@@ -105,6 +107,10 @@ pub struct EmuApp {
     core: Box<dyn EmulatorCore>,
     active_console: ConsoleKind,
     audio: AudioOutput,
+    gamepads: Option<gilrs::Gilrs>,
+    active_gamepad: Option<gilrs::GamepadId>,
+    shortcut_gamepad: Option<gilrs::GamepadId>,
+    gamepad_presses: Vec<gilrs::Button>,
     config: AppConfig,
     active_tab: HubTab,
     platform_filter: PlatformFilter,
@@ -112,6 +118,7 @@ pub struct EmuApp {
     grid_view: bool,
     in_game: bool,
     fullscreen: bool,
+    big_picture: big_picture::BigPicture,
     selected_rom: Option<PathBuf>,
     rom_path: Option<PathBuf>,
     rom_size_bytes: usize,
@@ -147,13 +154,24 @@ impl EmuApp {
             core: Box::new(GameBoy::new()),
             active_console: ConsoleKind::GameBoyDmg,
             audio,
+            gamepads: match gilrs::Gilrs::new() {
+                Ok(gamepads) => Some(gamepads),
+                Err(error) => {
+                    eprintln!("Não foi possível iniciar o suporte a controles: {error}");
+                    None
+                }
+            },
+            active_gamepad: None,
+            shortcut_gamepad: None,
+            gamepad_presses: Vec::new(),
             config,
             active_tab: HubTab::Library,
-            platform_filter: PlatformFilter::GameBoyDmg,
+            platform_filter: PlatformFilter::AllGames,
             sort_mode: SortMode::NameAsc,
             grid_view: true,
             in_game: false,
             fullscreen: false,
+            big_picture: Default::default(),
             selected_rom: None,
             rom_path: None,
             rom_size_bytes: 0,
@@ -373,10 +391,67 @@ impl EmuApp {
         steps > 0
     }
 
+    fn player_gamepad(&self) -> Option<gilrs::Gamepad<'_>> {
+        let pads = self.gamepads.as_ref()?;
+        self.active_gamepad
+            .and_then(|id| pads.connected_gamepad(id))
+            .or_else(|| pads.gamepads().next().map(|(_, pad)| pad))
+    }
+
+    fn poll_gamepads(&mut self, ctx: &egui::Context) {
+        use gilrs::{Axis, EventType};
+
+        self.gamepad_presses.clear();
+        if ctx.input(|input| input.events.iter().any(|event| {
+            matches!(event, egui::Event::Key { pressed: true, .. })
+        })) {
+            self.shortcut_gamepad = None;
+        }
+        let Some(gamepads) = &mut self.gamepads else { return; };
+        if self.big_picture.enabled && !self.in_game {
+            ctx.request_repaint_after(Duration::from_millis(16));
+        }
+        while let Some(event) = gamepads.next_event() {
+            match event.event {
+                EventType::ButtonPressed(button, _) => {
+                    self.shortcut_gamepad = Some(event.id);
+                    self.active_gamepad = Some(event.id);
+                    self.gamepad_presses.push(button);
+                }
+                EventType::AxisChanged(Axis::LeftStickX | Axis::LeftStickY, value, _)
+                    if value.abs() > 0.5 =>
+                {
+                    self.active_gamepad = Some(event.id);
+                }
+                EventType::Disconnected => {
+                    if self.active_gamepad == Some(event.id) {
+                        self.active_gamepad = None;
+                    }
+                    if self.shortcut_gamepad == Some(event.id) {
+                        self.shortcut_gamepad = None;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
     fn read_joypad(&self, ctx: &egui::Context) -> JoypadState {
         if self.capturing_key.is_some() {
             return JoypadState::default();
         }
+        use gilrs::{Axis, Button};
+
+        let pad = self.player_gamepad();
+        let pressed = |button| pad.as_ref().is_some_and(|pad| pad.is_pressed(button));
+        let axis = |axis| pad.as_ref().map_or(0.0, |pad| pad.value(axis));
+        let x = axis(Axis::LeftStickX);
+        let y = axis(Axis::LeftStickY);
+        let (a, b) = match self.active_console {
+            ConsoleKind::GameBoyDmg => (Button::South, Button::West),
+            ConsoleKind::Snes => (Button::East, Button::South),
+        };
+
         ctx.input(|i| {
             let down = |btn: ControlButton| -> bool {
                 self.config
@@ -385,14 +460,18 @@ impl EmuApp {
                     .is_some_and(|k| i.key_down(k))
             };
             JoypadState {
-                up: down(ControlButton::Up),
-                down: down(ControlButton::Down),
-                left: down(ControlButton::Left),
-                right: down(ControlButton::Right),
-                a: down(ControlButton::A),
-                b: down(ControlButton::B),
-                start: down(ControlButton::Start),
-                select: down(ControlButton::Select) || i.modifiers.shift,
+                up: down(ControlButton::Up) || pressed(Button::DPadUp) || y > 0.5,
+                down: down(ControlButton::Down) || pressed(Button::DPadDown) || y < -0.5,
+                left: down(ControlButton::Left) || pressed(Button::DPadLeft) || x < -0.5,
+                right: down(ControlButton::Right) || pressed(Button::DPadRight) || x > 0.5,
+                a: down(ControlButton::A) || pressed(a),
+                b: down(ControlButton::B) || pressed(b) || (self.active_console == ConsoleKind::GameBoyDmg && pressed(Button::East)),
+                x: pressed(Button::North),
+                y: pressed(Button::West),
+                l: pressed(Button::LeftTrigger),
+                r: pressed(Button::RightTrigger),
+                start: down(ControlButton::Start) || pressed(Button::Start),
+                select: down(ControlButton::Select) || i.modifiers.shift || pressed(Button::Select),
             }
         })
     }
@@ -479,7 +558,7 @@ impl EmuApp {
         self.running = false;
         self.state_feedback = None;
         self.audio.clear();
-        self.set_fullscreen(ctx, false);
+        self.set_fullscreen(ctx, self.big_picture.enabled);
     }
 
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
@@ -492,6 +571,10 @@ impl EmuApp {
                 i.key_pressed(egui::Key::Escape),
             )
         });
+        if esc_pressed && self.big_picture.enabled {
+            self.return_to_hub(ctx);
+            return;
+        }
         if f11_pressed {
             self.set_fullscreen(ctx, !self.fullscreen);
         } else if esc_pressed && self.fullscreen {
@@ -615,6 +698,9 @@ impl EmuApp {
                     });
 
                     ui.add_space(28.0);
+                    if !self.in_game && ui.button("Big Picture (F11)").clicked() {
+                        self.toggle_big_picture(ctx);
+                    }
 
                     if self.in_game {
                         if ui
@@ -743,11 +829,11 @@ impl EmuApp {
                         if ui
                             .add_sized(
                                 [62.0, 30.0],
-                                egui::Button::new("Folder")
+                                egui::Button::new("Pasta")
                                     .fill(BG_CARD)
                                     .rounding(Rounding::same(6.0)),
                             )
-                            .on_hover_text("Choose ROMs Folder")
+                            .on_hover_text("Escolher a pasta da biblioteca")
                             .clicked()
                         {
                             self.choose_folder_dialog();
@@ -756,11 +842,11 @@ impl EmuApp {
                         ui.add_sized(
                             [180.0, 28.0],
                             egui::TextEdit::singleline(&mut self.search_query)
-                                .hint_text("Search games..."),
+                                .hint_text("Buscar jogos…"),
                         );
 
                         let add_btn = egui::Button::new(
-                            RichText::new("+ Add ROM / Folder")
+                            RichText::new("Abrir ROM…")
                                 .strong()
                                 .size(12.0)
                                 .color(ACCENT_GREEN_TEXT),
@@ -1229,32 +1315,32 @@ impl EmuApp {
         ui.add_space(14.0);
 
         if roms.is_empty() {
-            ui.centered_and_justified(|ui| {
-                ui.vertical_centered(|ui| {
-                    ui.label(
-                        RichText::new("No ROMs found in library")
-                            .size(16.0)
-                            .color(TEXT_PRIMARY),
-                    );
+            let empty_library = self.library_roms.is_empty();
+            egui::Frame::none()
+                .fill(BG_PANEL)
+                .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                .rounding(Rounding::same(10.0))
+                .inner_margin(Margin::same(22.0))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.heading(if empty_library { "Sua biblioteca está vazia" } else { "Nenhum jogo neste filtro" });
                     ui.add_space(6.0);
-                    ui.label(
-                        RichText::new(
-                            "Click \"+ Add ROM / Folder\" or the folder icon to scan your .gb games.",
-                        )
-                        .color(TEXT_MUTED),
-                    );
-                    ui.add_space(12.0);
-                    if ui
-                        .add_sized(
-                            [160.0, 32.0],
-                            egui::Button::new("Choose ROMs Folder").fill(BG_CARD),
-                        )
-                        .clicked()
-                    {
-                        self.choose_folder_dialog();
+                    if empty_library {
+                        ui.label(RichText::new("Escolha uma pasta com jogos de Game Boy (.gb) ou SNES (.sfc, .smc), ou abra uma ROM diretamente.").color(TEXT_MUTED));
+                        ui.add_space(12.0);
+                        ui.horizontal(|ui| {
+                            if ui.button("Escolher pasta").clicked() {
+                                self.choose_folder_dialog();
+                            }
+                            if ui.button("Abrir ROM").clicked() {
+                                self.open_rom_dialog();
+                            }
+                        });
+                    } else if ui.button("Mostrar todos os jogos").clicked() {
+                        self.search_query.clear();
+                        self.platform_filter = PlatformFilter::AllGames;
                     }
                 });
-            });
             return;
         }
 
@@ -1513,6 +1599,30 @@ impl EmuApp {
 
     fn draw_controllers_tab(&mut self, ui: &mut egui::Ui) {
         ui.label(RichText::new("Controller Mapping").strong().size(18.0));
+        if self.gamepads.is_some() {
+            ui.ctx().request_repaint_after(Duration::from_millis(33));
+            if let Some(pad) = self.player_gamepad() {
+                ui.label(format!("Controle do jogador 1: {}", pad.name()));
+                let input = self.read_joypad(ui.ctx());
+                let held = [
+                    ("Cima", input.up), ("Baixo", input.down),
+                    ("Esquerda", input.left), ("Direita", input.right),
+                    ("A", input.a), ("B", input.b), ("X", input.x), ("Y", input.y),
+                    ("L", input.l), ("R", input.r), ("Start", input.start), ("Select", input.select),
+                ].into_iter().filter_map(|(name, down)| down.then_some(name)).collect::<Vec<_>>();
+                ui.label(if held.is_empty() {
+                    "Pressione um botão para testar a entrada.".to_owned()
+                } else {
+                    format!("Entrada: {}", held.join(", "))
+                });
+            } else {
+                ui.label("Conecte um controle Xbox ou DualSense por USB ou Bluetooth.");
+            }
+        }
+        else {
+            ui.label("O sistema de controles não pôde ser iniciado. Veja o erro no terminal.");
+        }
+        ui.label("Atalhos do teclado");
         ui.add_space(12.0);
         egui::Frame::none()
             .fill(BG_CARD)
@@ -1762,10 +1872,19 @@ impl EmuApp {
 
 impl eframe::App for EmuApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.poll_gamepads(ctx);
         self.handle_key_capture(ctx);
         self.handle_shortcuts(ctx);
         let frame_ready = self.step_emulation(ctx);
         self.update_framebuffer_texture(ctx, frame_ready);
+
+        if !self.in_game {
+            self.handle_big_picture_shortcuts(ctx);
+            if self.big_picture.enabled {
+                self.draw_big_picture(ctx);
+                return;
+            }
+        }
 
         self.draw_top_nav(ctx);
         self.draw_hub_bottom_bar(ctx);

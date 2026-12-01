@@ -9,6 +9,7 @@ emu-gb = { path = "../emu-gb" }
 emu-snes = { path = "../emu-snes" }
 eframe = "0.29"
 cpal = "0.15"
+gilrs = "0.11"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 rfd = "0.15"
 serde = { version = "1", features = ["derive"] }

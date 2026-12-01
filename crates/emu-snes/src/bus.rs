@@ -267,6 +267,9 @@ impl Bus {
         if self.joypad.a {
             v |= 0x80;
         }
+        if self.joypad.x { v |= 0x40; }
+        if self.joypad.l { v |= 0x20; }
+        if self.joypad.r { v |= 0x10; }
         v
     }
 
@@ -274,6 +277,7 @@ impl Bus {
         // High byte: B(7), Y(6), Select(5), Start(4), Up(3), Down(2), Left(1), Right(0)
         let mut v = 0u8;
         if self.joypad.b { v |= 0x80; }
+        if self.joypad.y { v |= 0x40; }
         if self.joypad.select { v |= 0x20; }
         if self.joypad.start { v |= 0x10; }
         if self.joypad.up { v |= 0x08; }
