@@ -3,5 +3,14 @@ resolver = "2"
 members = [
     "crates/emu-core",
     "crates/emu-gb",
+    "crates/emu-snes",
     "crates/emu-frontend",
 ]
+
+[profile.dev.package.emu-snes]
+opt-level = 2
+
+[profile.dev.package.snes-apu]
+opt-level = 2
+# The upstream core relies on wrapping arithmetic for SPC700 registers.
+overflow-checks = false

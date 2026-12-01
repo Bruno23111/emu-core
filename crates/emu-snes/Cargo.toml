@@ -1,0 +1,10 @@
+[package]
+name = "emu-snes"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+emu-core = { path = "../emu-core" }
+serde = { version = "1", features = ["derive"] }
+snes-apu = { path = "../snes-apu" }
+toml = "0.8"

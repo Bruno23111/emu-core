@@ -12,7 +12,7 @@ const DUTY_TABLE: [[u8; 8]; 4] = [
 
 const NOISE_DIVISORS: [u32; 8] = [8, 16, 32, 48, 64, 80, 96, 112];
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 struct Envelope {
     initial_volume: u8,
     add_mode: bool,
@@ -55,7 +55,7 @@ impl Envelope {
     }
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 struct PulseChannel {
     enabled: bool,
     has_sweep: bool,
@@ -178,7 +178,7 @@ impl PulseChannel {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 struct WaveChannel {
     enabled: bool,
     dac_enabled: bool,
@@ -262,7 +262,7 @@ impl WaveChannel {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 struct NoiseChannel {
     enabled: bool,
     length_counter: u8,
@@ -345,7 +345,7 @@ impl NoiseChannel {
 }
 
 /// Game Boy (DMG) Audio Processing Unit (APU) with 4 sound channels.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct Apu {
     power_on: bool,
     nr50: u8,
@@ -358,6 +358,7 @@ pub struct Apu {
     frame_seq_cycles: u32,
     frame_seq_step: u8,
     sample_cycles: f64,
+    #[serde(skip, default)]
     sample_buffer: Vec<f32>,
 }
 

@@ -1,14 +1,17 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Align2, Color32, FontId, Margin, RichText, Rounding, Sense, Stroke, Vec2};
 use emu_core::{EmulatorCore, JoypadState, RGBA_BYTES_PER_PIXEL};
 use emu_gb::GameBoy;
+use emu_snes::{Snes, NTSC_FRAME_DURATION_SECS};
 
 use crate::audio::AudioOutput;
 use crate::config::{AppConfig, ControlButton, DmgPalette, TextureFilter, VideoScale};
+use crate::game_state;
 
 const BG_CANVAS: Color32 = Color32::from_rgb(0x13, 0x15, 0x18);
 const BG_PANEL: Color32 = Color32::from_rgb(0x18, 0x1B, 0x20);
@@ -24,7 +27,7 @@ const BADGE_TEAL_FG: Color32 = ACCENT_LIGHT;
 const TEXT_PRIMARY: Color32 = Color32::from_rgb(0xE6, 0xEB, 0xF0);
 const TEXT_MUTED: Color32 = Color32::from_rgb(0x8B, 0x94, 0x9E);
 
-const FRAME_DURATION_SECS: f64 = 1.0 / 59.7275;
+const DMG_FRAME_DURATION_SECS: f64 = 1.0 / 59.7275;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum HubTab {
@@ -35,9 +38,51 @@ enum HubTab {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ConsoleKind {
+    GameBoyDmg,
+    Snes,
+}
+
+impl ConsoleKind {
+    fn from_path(path: &Path) -> Self {
+        let is_snes = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("sfc") || e.eq_ignore_ascii_case("smc"));
+        if is_snes {
+            Self::Snes
+        } else {
+            Self::GameBoyDmg
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::GameBoyDmg => "Game Boy (DMG)",
+            Self::Snes => "Super Nintendo (SNES)",
+        }
+    }
+
+    fn short_tag(self) -> &'static str {
+        match self {
+            Self::GameBoyDmg => "DMG",
+            Self::Snes => "SNES",
+        }
+    }
+
+    fn engine_label(self) -> &'static str {
+        match self {
+            Self::GameBoyDmg => "emu-gb v0.1.0",
+            Self::Snes => "emu-snes v0.1.0",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PlatformFilter {
     AllGames,
     GameBoyDmg,
+    Snes,
     RecentPlayed,
     Favorites,
 }
@@ -53,10 +98,12 @@ struct RomEntry {
     path: PathBuf,
     title: String,
     size_bytes: usize,
+    console: ConsoleKind,
 }
 
 pub struct EmuApp {
     core: Box<dyn EmulatorCore>,
+    active_console: ConsoleKind,
     audio: AudioOutput,
     config: AppConfig,
     active_tab: HubTab,
@@ -75,12 +122,17 @@ pub struct EmuApp {
     library_roms: Vec<RomEntry>,
     capturing_key: Option<ControlButton>,
     error_message: Option<String>,
+    state_feedback: Option<(String, bool, Instant)>,
     texture: Option<egui::TextureHandle>,
+    texture_settings: (DmgPalette, TextureFilter),
     app_icon: Option<egui::TextureHandle>,
     cover_textures: HashMap<PathBuf, Option<egui::TextureHandle>>,
+    pending_cover: Option<(PathBuf, Receiver<Option<egui::TextureHandle>>)>,
     last_tick: Instant,
     frame_accumulator: f64,
     fps_estimate: f32,
+    fps_sample_time: f64,
+    fps_sample_frames: u32,
 }
 
 impl EmuApp {
@@ -90,8 +142,10 @@ impl EmuApp {
         let config = AppConfig::load();
         let audio = AudioOutput::new(config.volume);
         let app_icon = load_app_icon_texture(&cc.egui_ctx);
+        let texture_settings = (config.palette, config.filter);
         let mut app = Self {
             core: Box::new(GameBoy::new()),
+            active_console: ConsoleKind::GameBoyDmg,
             audio,
             config,
             active_tab: HubTab::Library,
@@ -110,12 +164,17 @@ impl EmuApp {
             library_roms: Vec::new(),
             capturing_key: None,
             error_message: None,
+            state_feedback: None,
             texture: None,
+            texture_settings,
             app_icon,
             cover_textures: HashMap::new(),
+            pending_cover: None,
             last_tick: Instant::now(),
             frame_accumulator: 0.0,
             fps_estimate: 60.0,
+            fps_sample_time: 0.0,
+            fps_sample_frames: 0,
         };
 
         app.refresh_library();
@@ -136,11 +195,11 @@ impl EmuApp {
             if let Ok(entries) = fs::read_dir(folder) {
                 for entry in entries.flatten() {
                     let path = entry.path();
-                    if path
-                        .extension()
-                        .and_then(|e| e.to_str())
-                        .is_some_and(|e| e.eq_ignore_ascii_case("gb"))
-                    {
+                    if path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+                        e.eq_ignore_ascii_case("gb")
+                            || e.eq_ignore_ascii_case("sfc")
+                            || e.eq_ignore_ascii_case("smc")
+                    }) {
                         paths.push(path);
                     }
                 }
@@ -162,10 +221,12 @@ impl EmuApp {
                     .unwrap_or("Unknown")
                     .to_string();
                 let size_bytes = fs::metadata(&path).map(|m| m.len() as usize).unwrap_or(0);
+                let console = ConsoleKind::from_path(&path);
                 RomEntry {
                     path,
                     title,
                     size_bytes,
+                    console,
                 }
             })
             .collect();
@@ -181,7 +242,9 @@ impl EmuApp {
                     return false;
                 }
                 match self.platform_filter {
-                    PlatformFilter::AllGames | PlatformFilter::GameBoyDmg => true,
+                    PlatformFilter::AllGames => true,
+                    PlatformFilter::GameBoyDmg => entry.console == ConsoleKind::GameBoyDmg,
+                    PlatformFilter::Snes => entry.console == ConsoleKind::Snes,
                     PlatformFilter::RecentPlayed => {
                         self.config.recent_roms.iter().any(|p| p == &entry.path)
                     }
@@ -207,9 +270,18 @@ impl EmuApp {
     }
 
     fn launch_rom(&mut self, path: &Path) {
+        let console = ConsoleKind::from_path(path);
+        let mut next_core: Box<dyn EmulatorCore> = match console {
+            ConsoleKind::GameBoyDmg => Box::new(GameBoy::new()),
+            ConsoleKind::Snes => Box::new(Snes::new()),
+        };
+
         match fs::read(path) {
-            Ok(bytes) => match self.core.load_rom(&bytes) {
+            Ok(bytes) => match next_core.load_rom(&bytes) {
                 Ok(()) => {
+                    self.core = next_core;
+                    self.active_console = console;
+                    self.texture = None;
                     self.rom_size_bytes = bytes.len();
                     self.rom_path = Some(path.to_path_buf());
                     self.selected_rom = Some(path.to_path_buf());
@@ -217,7 +289,12 @@ impl EmuApp {
                     self.running = true;
                     self.in_game = true;
                     self.error_message = None;
+                    self.state_feedback = None;
                     self.frame_accumulator = 0.0;
+                    self.last_tick = Instant::now();
+                    self.fps_sample_time = 0.0;
+                    self.fps_sample_frames = 0;
+                    self.fps_estimate = 0.0;
                     self.audio.clear();
                     self.config.add_recent_rom(path);
                     self.refresh_library();
@@ -233,7 +310,10 @@ impl EmuApp {
     }
 
     fn open_rom_dialog(&mut self) {
-        let mut dialog = rfd::FileDialog::new().add_filter("Game Boy ROM", &["gb"]);
+        let mut dialog = rfd::FileDialog::new()
+            .add_filter("Console ROMs", &["gb", "sfc", "smc"])
+            .add_filter("Game Boy", &["gb"])
+            .add_filter("Super Nintendo", &["sfc", "smc"]);
         if let Some(folder) = &self.config.roms_folder {
             dialog = dialog.set_directory(folder);
         }
@@ -250,37 +330,47 @@ impl EmuApp {
         }
     }
 
-    fn step_emulation(&mut self, ctx: &egui::Context) {
+    fn step_emulation(&mut self, ctx: &egui::Context) -> bool {
         let now = Instant::now();
-        let dt = now.duration_since(self.last_tick).as_secs_f64().min(0.1);
+        let dt = now.duration_since(self.last_tick).as_secs_f64();
         self.last_tick = now;
 
         if !self.in_game || !self.rom_loaded || !self.running {
-            return;
-        }
-
-        if dt > 0.0 {
-            let instant_fps = (1.0 / dt) as f32;
-            self.fps_estimate = self.fps_estimate * 0.9 + instant_fps * 0.1;
+            return false;
         }
 
         let joypad = self.read_joypad(ctx);
         self.core.set_joypad(joypad);
 
         let speed = if self.fast_forward { 2.0 } else { 1.0 };
-        self.frame_accumulator += dt * speed;
+        let frame_duration = match self.active_console {
+            ConsoleKind::GameBoyDmg => DMG_FRAME_DURATION_SECS,
+            ConsoleKind::Snes => NTSC_FRAME_DURATION_SECS,
+        };
+        const MAX_STEPS: u32 = 4;
+        self.frame_accumulator = (self.frame_accumulator + dt * speed)
+            .min(frame_duration * f64::from(MAX_STEPS));
 
         let mut steps = 0;
-        while self.frame_accumulator >= FRAME_DURATION_SECS && steps < 4 {
+        while self.frame_accumulator >= frame_duration && steps < MAX_STEPS {
             self.core.step_frame();
             let _ = self.core.take_serial_output();
             let samples = self.core.take_audio_samples();
             self.audio.push_samples(&samples);
-            self.frame_accumulator -= FRAME_DURATION_SECS;
+            self.frame_accumulator -= frame_duration;
             steps += 1;
         }
 
+        self.fps_sample_time += dt;
+        self.fps_sample_frames += steps;
+        if self.fps_sample_time >= 0.25 {
+            self.fps_estimate = (f64::from(self.fps_sample_frames) / self.fps_sample_time) as f32;
+            self.fps_sample_frames = 0;
+            self.fps_sample_time = 0.0;
+        }
+
         ctx.request_repaint();
+        steps > 0
     }
 
     fn read_joypad(&self, ctx: &egui::Context) -> JoypadState {
@@ -333,32 +423,41 @@ impl EmuApp {
         }
     }
 
-    fn update_framebuffer_texture(&mut self, ctx: &egui::Context) {
+    fn update_framebuffer_texture(&mut self, ctx: &egui::Context, frame_ready: bool) {
         if !self.in_game {
             return;
         }
+        let settings = (self.config.palette, self.config.filter);
+        if !frame_ready && self.texture.is_some() && self.texture_settings == settings {
+            return;
+        }
+        self.texture_settings = settings;
         let spec = self.core.video_spec();
         let width = spec.width as usize;
         let height = spec.height as usize;
         let raw = self.core.framebuffer_rgba();
         let shades = self.config.palette.shades();
 
-        let mut remapped = Vec::with_capacity(width * height * RGBA_BYTES_PER_PIXEL);
-        if self.config.palette == DmgPalette::DmgClassic {
-            remapped.extend_from_slice(raw);
-        } else {
-            for px in raw.chunks_exact(RGBA_BYTES_PER_PIXEL) {
-                let shade_idx = match px[0] {
-                    0xE0 => 0,
-                    0x88 => 1,
-                    0x34 => 2,
-                    _ => 3,
-                };
-                remapped.extend_from_slice(&shades[shade_idx]);
-            }
-        }
+        let remapped_buf;
+        let pixels: &[u8] =
+            if self.active_console == ConsoleKind::GameBoyDmg && self.config.palette != DmgPalette::DmgClassic {
+                let mut remapped = Vec::with_capacity(width * height * RGBA_BYTES_PER_PIXEL);
+                for px in raw.chunks_exact(RGBA_BYTES_PER_PIXEL) {
+                    let shade_idx = match px[0] {
+                        0xE0 => 0,
+                        0x88 => 1,
+                        0x34 => 2,
+                        _ => 3,
+                    };
+                    remapped.extend_from_slice(&shades[shade_idx]);
+                }
+                remapped_buf = remapped;
+                &remapped_buf
+            } else {
+                raw
+            };
 
-        let image = egui::ColorImage::from_rgba_unmultiplied([width, height], &remapped);
+        let image = egui::ColorImage::from_rgba_unmultiplied([width, height], pixels);
         let options = self.config.filter.egui_options();
         match &mut self.texture {
             Some(tex) => tex.set(image, options),
@@ -378,6 +477,7 @@ impl EmuApp {
     fn return_to_hub(&mut self, ctx: &egui::Context) {
         self.in_game = false;
         self.running = false;
+        self.state_feedback = None;
         self.audio.clear();
         self.set_fullscreen(ctx, false);
     }
@@ -397,6 +497,89 @@ impl EmuApp {
         } else if esc_pressed && self.fullscreen {
             self.set_fullscreen(ctx, false);
         }
+
+        if self.core.save_state_id().is_some() {
+            let action = ctx.input(|input| {
+                input.events.iter().find_map(|event| match event {
+                    egui::Event::Key { key: egui::Key::F5, pressed: true, repeat: false, .. } => Some(true),
+                    egui::Event::Key { key: egui::Key::F8, pressed: true, repeat: false, .. } => Some(false),
+                    _ => None,
+                })
+            });
+            if let Some(save) = action {
+                self.change_game_state(ctx, save);
+            }
+        }
+    }
+
+    fn change_game_state(&mut self, ctx: &egui::Context, save: bool) {
+        let Some(id) = self.core.save_state_id() else {
+            return;
+        };
+        let path = game_state::slot_path(id);
+        let result = if save {
+            self.core.save_state().and_then(|bytes| {
+                game_state::save(&path, &bytes)
+                    .map_err(|err| format!("Falha ao salvar o estado ({err})."))
+            })
+        } else {
+            game_state::load(&path)
+                .map_err(|err| match err.kind() {
+                    std::io::ErrorKind::NotFound => "Ainda não há estado salvo para este jogo.".into(),
+                    _ => format!("Falha ao ler o estado ({err})."),
+                })
+                .and_then(|bytes| self.core.load_state(&bytes))
+                .map(|()| {
+                    self.texture = None;
+                    self.frame_accumulator = 0.0;
+                    self.audio.clear();
+                })
+        };
+
+        let now = Instant::now();
+        self.last_tick = now;
+        self.state_feedback = Some(match result {
+            Ok(()) if save => ("Estado salvo.".into(), true, now),
+            Ok(()) => ("Estado carregado.".into(), true, now),
+            Err(err) => (err, false, now),
+        });
+        ctx.request_repaint();
+    }
+
+    fn draw_state_menu(&mut self, ui: &mut egui::Ui) {
+        if self.core.save_state_id().is_none() {
+            return;
+        }
+        ui.menu_button("Estado", |ui| {
+            if ui.button("Salvar estado (F5)").on_hover_text("Substitui o estado salvo desta ROM").clicked() {
+                self.change_game_state(ui.ctx(), true);
+                ui.close_menu();
+            }
+            if ui.button("Carregar estado (F8)").clicked() {
+                self.change_game_state(ui.ctx(), false);
+                ui.close_menu();
+            }
+        });
+    }
+
+    fn draw_state_feedback(&self, ctx: &egui::Context) {
+        let Some((message, success, time)) = &self.state_feedback else {
+            return;
+        };
+        let Some(remaining) = Duration::from_secs(4).checked_sub(time.elapsed()) else {
+            return;
+        };
+        ctx.request_repaint_after(remaining);
+        egui::Area::new(egui::Id::new("game_state_feedback"))
+            .anchor(Align2::CENTER_BOTTOM, Vec2::new(0.0, -18.0))
+            .order(egui::Order::Foreground)
+            .interactable(false)
+            .show(ctx, |ui| {
+                egui::Frame::popup(ui.style()).show(ui, |ui| {
+                    let color = if *success { TEXT_PRIMARY } else { ACCENT_LIGHT };
+                    ui.label(RichText::new(message).color(color));
+                });
+            });
     }
 
     fn draw_top_nav(&mut self, ctx: &egui::Context) {
@@ -486,9 +669,12 @@ impl EmuApp {
                             .clicked()
                         {
                             self.core.reset();
+                            self.texture = None;
                             self.audio.clear();
+                            ctx.request_repaint();
                         }
                         let speed_lbl = if self.fast_forward { "2x" } else { "1x" };
+                        self.draw_state_menu(ui);
                         if ui
                             .add_sized(
                                 [36.0, 30.0],
@@ -613,6 +799,17 @@ impl EmuApp {
                 ui.add_space(8.0);
 
                 let total_count = self.library_roms.len();
+                let dmg_count = self
+                    .library_roms
+                    .iter()
+                    .filter(|e| e.console == ConsoleKind::GameBoyDmg)
+                    .count();
+                let snes_count = self
+                    .library_roms
+                    .iter()
+                    .filter(|e| e.console == ConsoleKind::Snes)
+                    .count();
+
                 if self.platform_button(
                     ui,
                     "pf_all",
@@ -631,7 +828,7 @@ impl EmuApp {
                     "pf_dmg",
                     "[GB]",
                     "Game Boy (DMG)",
-                    Some(&total_count.to_string()),
+                    Some(&dmg_count.to_string()),
                     None,
                     self.platform_filter == PlatformFilter::GameBoyDmg,
                 ) {
@@ -639,8 +836,20 @@ impl EmuApp {
                     self.active_tab = HubTab::Library;
                 }
 
+                if self.platform_button(
+                    ui,
+                    "pf_snes",
+                    "[SN]",
+                    "Super Nintendo (SNES)",
+                    Some(&snes_count.to_string()),
+                    None,
+                    self.platform_filter == PlatformFilter::Snes,
+                ) {
+                    self.platform_filter = PlatformFilter::Snes;
+                    self.active_tab = HubTab::Library;
+                }
+
                 for (name, badge) in [
-                    ("Super Nintendo (SNES)", "Future"),
                     ("Nintendo 64", "Future"),
                     ("Nintendo 3DS", "Future"),
                 ] {
@@ -795,8 +1004,9 @@ impl EmuApp {
                             .unwrap_or("No ROM");
                         ui.label(
                             RichText::new(format!(
-                                "{}   |   Core: Game Boy (DMG)   |   ROM Size: {} KB",
+                                "{}   |   Core: {}   |   ROM Size: {} KB",
                                 rom_name,
+                                self.active_console.label(),
                                 self.rom_size_bytes / 1024
                             ))
                             .size(11.5)
@@ -830,6 +1040,7 @@ impl EmuApp {
             .map(|m| m.len() / 1024)
             .unwrap_or(0);
 
+        let selected_console = ConsoleKind::from_path(&selected_path);
         egui::TopBottomPanel::bottom("hub_footer")
             .exact_height(64.0)
             .frame(
@@ -858,7 +1069,7 @@ impl EmuApp {
                             .truncate(),
                         );
                         ui.label(
-                            RichText::new(format!("Game Boy (DMG)  |  {} KB", size_kb))
+                            RichText::new(format!("{}  |  {} KB", selected_console.label(), size_kb))
                                 .size(11.5)
                                 .color(TEXT_MUTED),
                         );
@@ -901,7 +1112,7 @@ impl EmuApp {
                                 }
                             });
                             ui.label(
-                                RichText::new("Engine: emu-gb v0.1.0 | 60 FPS target")
+                                RichText::new(format!("Engine: {} | 60 FPS target", selected_console.engine_label()))
                                     .size(10.5)
                                     .color(TEXT_MUTED),
                             );
@@ -943,6 +1154,7 @@ impl EmuApp {
         let header_title = match self.platform_filter {
             PlatformFilter::AllGames => "All Games Library",
             PlatformFilter::GameBoyDmg => "Game Boy (DMG) Library",
+            PlatformFilter::Snes => "Super Nintendo (SNES) Library",
             PlatformFilter::RecentPlayed => "Recently Played",
             PlatformFilter::Favorites => "Favorite Games",
         };
@@ -1202,7 +1414,8 @@ impl EmuApp {
                                                 .show(ui, |ui| {
                                                     ui.label(
                                                         RichText::new(format!(
-                                                            "DMG | {} KB",
+                                                            "{} | {} KB",
+                                                            entry.console.short_tag(),
                                                             entry.size_bytes / 1024
                                                         ))
                                                         .size(10.5)
@@ -1263,8 +1476,22 @@ impl EmuApp {
             });
 
         ui.add_space(12.0);
+        egui::Frame::none()
+            .fill(BG_CARD)
+            .stroke(Stroke::new(1.0_f32, ACCENT_GREEN))
+            .rounding(Rounding::same(8.0))
+            .inner_margin(Margin::same(14.0))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(RichText::new("Super Nintendo (SNES) — emu-snes v0.1.0 (Phase 1)").strong().size(15.0));
+                ui.add_space(4.0);
+                ui.label(RichText::new("• CPU: WDC 65C816 (Emulation + 16-bit Native Mode)").color(TEXT_MUTED));
+                ui.label(RichText::new("• Video: 256x224 PPU (BGR555 CGRAM, BG1 Mode 0/1)").color(TEXT_MUTED));
+                ui.label(RichText::new("• Mappers: LoROM, HiROM + 8-Channel DMA").color(TEXT_MUTED));
+            });
+
+        ui.add_space(12.0);
         for (name, desc) in [
-            ("Super Nintendo (SNES)", "Planned — Ricoh 5A22 + Mode 7 PPU"),
             ("Nintendo 64", "Planned — MIPS VR4300 + RDP"),
             ("Nintendo 3DS", "Planned — ARM11 + PICA200"),
         ] {
@@ -1512,6 +1739,9 @@ impl EmuApp {
                                     {
                                         self.return_to_hub(ctx);
                                     }
+                                    if self.in_game {
+                                        self.draw_state_menu(ui);
+                                    }
                                     if ui
                                         .add(
                                             egui::Button::new("Exit Fullscreen (Esc / F11)")
@@ -1534,13 +1764,14 @@ impl eframe::App for EmuApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.handle_key_capture(ctx);
         self.handle_shortcuts(ctx);
-        self.step_emulation(ctx);
-        self.update_framebuffer_texture(ctx);
+        let frame_ready = self.step_emulation(ctx);
+        self.update_framebuffer_texture(ctx, frame_ready);
 
         self.draw_top_nav(ctx);
         self.draw_hub_bottom_bar(ctx);
         self.draw_left_sidebar(ctx);
         self.draw_center_content(ctx);
+        self.draw_state_feedback(ctx);
     }
 }
 
@@ -1641,6 +1872,15 @@ fn draw_mini_cart_thumb(ui: &mut egui::Ui, _title: &str, cover: Option<&egui::Te
 
 impl EmuApp {
     fn ensure_next_cover(&mut self, ctx: &egui::Context) {
+        if let Some((path, result)) = &self.pending_cover {
+            let texture = match result.try_recv() {
+                Ok(texture) => texture,
+                Err(TryRecvError::Empty) => return,
+                Err(TryRecvError::Disconnected) => None,
+            };
+            self.cover_textures.insert(path.clone(), texture);
+            self.pending_cover = None;
+        }
         let next_path = self
             .library_roms
             .iter()
@@ -1651,9 +1891,22 @@ impl EmuApp {
             return;
         };
 
-        let tex = load_or_capture_cover(ctx, &path);
-        self.cover_textures.insert(path, tex);
-        ctx.request_repaint();
+        let (send, receive) = mpsc::channel();
+        let ctx = ctx.clone();
+        let cover_path = path.clone();
+        if std::thread::Builder::new()
+            .name("rom-cover".into())
+            .spawn(move || {
+                let texture = load_or_capture_cover(&ctx, &cover_path);
+                let _ = send.send(texture);
+                ctx.request_repaint();
+            })
+            .is_ok()
+        {
+            self.pending_cover = Some((path, receive));
+        } else {
+            self.cover_textures.insert(path, None);
+        }
     }
 }
 
@@ -1688,14 +1941,17 @@ fn load_or_capture_cover(ctx: &egui::Context, rom_path: &Path) -> Option<egui::T
 
     // 2. Otherwise boot ROM headlessly for 150 frames to capture its real title screen
     let rom_bytes = fs::read(rom_path).ok()?;
-    let mut gb = GameBoy::new();
-    gb.load_rom(&rom_bytes).ok()?;
+    let mut core: Box<dyn EmulatorCore> = match ConsoleKind::from_path(rom_path) {
+        ConsoleKind::GameBoyDmg => Box::new(GameBoy::new()),
+        ConsoleKind::Snes => Box::new(Snes::new()),
+    };
+    core.load_rom(&rom_bytes).ok()?;
     for _ in 0..150 {
-        gb.step_frame();
+        core.step_frame();
     }
 
-    let spec = gb.video_spec();
-    let rgba = gb.framebuffer_rgba();
+    let spec = core.video_spec();
+    let rgba = core.framebuffer_rgba();
 
     let _ = fs::create_dir_all(covers_dir);
     let cached_png = covers_dir.join(format!("{}.png", stem));

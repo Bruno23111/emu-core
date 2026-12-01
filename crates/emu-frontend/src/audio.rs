@@ -6,6 +6,7 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 
 const SOURCE_SAMPLE_RATE: f64 = 44_100.0;
 const MAX_BUFFER_FRAMES: usize = 8192;
+const START_BUFFER_FRAMES: usize = 1323; // 30 ms at 44.1 kHz
 
 /// Real-time stereo audio output stream backed by `cpal`.
 pub struct AudioOutput {
@@ -71,10 +72,9 @@ impl AudioOutput {
         let channels = supported.channels() as usize;
         let config: cpal::StreamConfig = supported.into();
 
-        // Nearest/linear step ratio from 44.1 kHz source to device sample rate.
         let step_ratio = SOURCE_SAMPLE_RATE / device_rate.max(1.0);
         let mut phase = 0.0f64;
-        let mut current = (0.0f32, 0.0f32);
+        let mut playing = false;
 
         let stream = device
             .build_output_stream(
@@ -90,14 +90,28 @@ impl AudioOutput {
                     };
 
                     for frame in data.chunks_mut(channels) {
+                        if !playing && q.len() >= START_BUFFER_FRAMES {
+                            playing = true;
+                        }
+                        if !playing || q.len() < 2 {
+                            playing = false;
+                            phase = 0.0;
+                            frame.fill(0.0);
+                            continue;
+                        }
+
+                        let (current, next) = (q[0], q[1]);
+                        let fraction = phase as f32;
+                        let left = current.0 + (next.0 - current.0) * fraction;
+                        let right = current.1 + (next.1 - current.1) * fraction;
+                        phase += step_ratio;
                         while phase >= 1.0 {
                             phase -= 1.0;
-                            current = q.pop_front().unwrap_or((0.0, 0.0));
+                            q.pop_front();
                         }
-                        phase += step_ratio;
 
-                        let l = (current.0 * vol).clamp(-1.0, 1.0);
-                        let r = (current.1 * vol).clamp(-1.0, 1.0);
+                        let l = (left * vol).clamp(-1.0, 1.0);
+                        let r = (right * vol).clamp(-1.0, 1.0);
                         if channels == 1 {
                             frame[0] = (l + r) * 0.5;
                         } else {

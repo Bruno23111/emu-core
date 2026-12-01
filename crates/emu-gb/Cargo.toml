@@ -5,3 +5,5 @@ edition = "2021"
 
 [dependencies]
 emu-core = { path = "../emu-core" }
+serde = { version = "1", features = ["derive"] }
+toml = "0.8"

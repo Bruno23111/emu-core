@@ -10,7 +10,7 @@ const RAM_BANK_SIZE: usize = 0x2000;
 /// Maximum ROM size for ROM-only cartridges (32 KiB).
 pub const MAX_ROM_ONLY_SIZE: usize = 0x8000;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 enum MapperKind {
     RomOnly,
     Mbc1,
@@ -18,9 +18,11 @@ enum MapperKind {
 }
 
 /// Game Boy cartridge abstraction supporting ROM-only and MBC1 mappers.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct Cartridge {
+    #[serde(with = "crate::state::hex_bytes")]
     rom: Vec<u8>,
+    #[serde(with = "crate::state::hex_bytes")]
     ram: Vec<u8>,
     mapper: MapperKind,
     ram_enabled: bool,
@@ -30,6 +32,14 @@ pub struct Cartridge {
 }
 
 impl Cartridge {
+    pub(crate) fn ram(&self) -> &[u8] { &self.ram }
+    pub(crate) fn set_ram(&mut self, ram: Vec<u8>) { self.ram = ram; }
+    pub(crate) fn rom_id(&self) -> u64 {
+        self.rom.iter().fold(0xcbf29ce484222325, |hash, byte| {
+            (hash ^ u64::from(*byte)).wrapping_mul(0x100000001b3)
+        })
+    }
+
     /// Creates an empty 32 KiB ROM-only cartridge filled with `0xFF`.
     pub fn empty() -> Self {
         Self {

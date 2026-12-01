@@ -25,8 +25,9 @@ pub struct PpuStepResult {
 ///
 /// Maintains the `160x144` RGBA8888 framebuffer, advances scanline timing (`LY`),
 /// updates `STAT` mode/coincidence bits, and renders Background, Window, and OAM sprites.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct Ppu {
+    #[serde(with = "crate::state::hex_bytes")]
     framebuffer: Vec<u8>,
     pub lcdc: u8,
     pub stat: u8,
@@ -51,6 +52,13 @@ impl Default for Ppu {
 }
 
 impl Ppu {
+    pub(crate) fn valid_state(&self) -> bool {
+        self.framebuffer.len() == SCREEN_WIDTH * SCREEN_HEIGHT * 4
+            && self.ly < TOTAL_SCANLINES
+            && self.dot_counter < CYCLES_PER_SCANLINE
+            && self.window_line <= SCREEN_HEIGHT as u8
+    }
+
     pub fn new() -> Self {
         let pixel_count = SCREEN_WIDTH * SCREEN_HEIGHT;
         let mut framebuffer = vec![0xFF; pixel_count * RGBA_BYTES_PER_PIXEL];

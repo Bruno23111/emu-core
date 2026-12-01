@@ -5,6 +5,7 @@ pub mod bus;
 pub mod cartridge;
 pub mod cpu;
 pub mod ppu;
+mod state;
 
 use emu_core::{EmulatorCore, JoypadState, VideoSpec};
 
@@ -24,6 +25,7 @@ pub struct GameBoy {
     pub cpu: Cpu,
     pub bus: Bus,
     rom_data: Vec<u8>,
+    rom_id: Option<u64>,
 }
 
 impl Default for GameBoy {
@@ -38,6 +40,7 @@ impl GameBoy {
             cpu: Cpu::new(),
             bus: Bus::new(Cartridge::empty()),
             rom_data: Vec::new(),
+            rom_id: None,
         }
     }
 }
@@ -52,6 +55,7 @@ impl EmulatorCore for GameBoy {
 
     fn load_rom(&mut self, rom: &[u8]) -> Result<(), String> {
         let cartridge = Cartridge::from_bytes(rom)?;
+        self.rom_id = Some(cartridge.rom_id());
         self.rom_data = rom.to_vec();
         self.cpu = Cpu::new();
         self.bus = Bus::new(cartridge);
@@ -84,6 +88,10 @@ impl EmulatorCore for GameBoy {
     fn set_joypad(&mut self, state: JoypadState) {
         self.bus.set_joypad(state);
     }
+
+    fn save_state_id(&self) -> Option<u64> { self.rom_id }
+    fn save_state(&self) -> Result<Vec<u8>, String> { self.encode_state() }
+    fn load_state(&mut self, bytes: &[u8]) -> Result<(), String> { self.restore_state(bytes) }
 
     fn take_serial_output(&mut self) -> Vec<u8> {
         self.bus.take_serial_output()
@@ -334,5 +342,24 @@ mod tests {
         // ~738 stereo frames (~1476 f32 samples) per 70_224 T-cycles at 44.1 kHz
         assert!(samples.len() > 1400);
         assert!(samples.iter().any(|&s| s != 0.0));
+    }
+
+    #[test]
+    fn gameboy_state_restores_and_resumes_exactly() {
+        let rom = make_test_rom(&[0x3E, 0x42, 0xEA, 0x00, 0xC0, 0x18, 0xF9]);
+        let mut original = GameBoy::new();
+        original.load_rom(&rom).unwrap();
+        original.step_frame();
+        let saved = original.save_state().unwrap();
+
+        let mut restored = GameBoy::new();
+        restored.load_rom(&rom).unwrap();
+        restored.load_state(&saved).unwrap();
+        assert_eq!(restored.framebuffer_rgba(), original.framebuffer_rgba());
+        assert_eq!(restored.save_state().unwrap(), saved);
+
+        original.step_frame();
+        restored.step_frame();
+        assert_eq!(restored.save_state().unwrap(), original.save_state().unwrap());
     }
 }

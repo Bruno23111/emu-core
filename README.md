@@ -36,6 +36,12 @@ cargo run -p emu-frontend -- "caminho\para\jogo.gb"
 cargo run -p emu-frontend -- "caminho\para\teste.gb" 120 --dump-ppm frame.ppm
 ```
 
+### Estados salvos do SNES
+
+Durante o jogo, abra o menu **Estado** ou use **F5** para salvar e **F8** para carregar.
+Cada ROM tem um slot na pasta `save-states/` do diretório de execução.
+Salvar novamente substitui o slot da ROM. Para continuar depois de fechar o app, abra a mesma ROM e pressione **F8**.
+
 ### Testes Unitários
 ```powershell
 cargo test

@@ -5,12 +5,19 @@ use crate::cartridge::Cartridge;
 use crate::ppu::Ppu;
 
 /// 64 KiB Game Boy (DMG) memory bus.
+#[derive(serde::Serialize, serde::Deserialize)]
 pub struct Bus {
+    #[serde(skip, default = "Cartridge::empty")]
     cartridge: Cartridge,
+    #[serde(with = "crate::state::hex_bytes")]
     vram: [u8; 0x2000],
+    #[serde(with = "crate::state::hex_bytes")]
     wram: [u8; 0x2000],
+    #[serde(with = "crate::state::hex_bytes")]
     oam: [u8; 0x00A0],
+    #[serde(with = "crate::state::hex_bytes")]
     io: [u8; 0x0080],
+    #[serde(with = "crate::state::hex_bytes")]
     hram: [u8; 0x007F],
     ie: u8,
     if_reg: u8,
@@ -34,6 +41,14 @@ impl Default for Bus {
 }
 
 impl Bus {
+    pub(crate) fn valid_state(&self) -> bool {
+        self.ppu.valid_state()
+            && self.timer_counter < 256
+    }
+
+    pub(crate) fn cartridge(&self) -> &Cartridge { &self.cartridge }
+    pub(crate) fn cartridge_mut(&mut self) -> &mut Cartridge { &mut self.cartridge }
+
     pub fn new(cartridge: Cartridge) -> Self {
         Self {
             cartridge,

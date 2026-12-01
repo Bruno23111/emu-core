@@ -4,7 +4,7 @@
 pub const RGBA_BYTES_PER_PIXEL: usize = 4;
 
 /// Standard digital joypad state shared across emulator cores.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub struct JoypadState {
     pub up: bool,
     pub down: bool,
@@ -42,6 +42,19 @@ pub trait EmulatorCore {
 
     /// Updates the current joypad button state.
     fn set_joypad(&mut self, state: JoypadState);
+
+    /// Returns the identifier of the loaded cartridge for per-ROM save states.
+    fn save_state_id(&self) -> Option<u64> {
+        None
+    }
+
+    fn save_state(&self) -> Result<Vec<u8>, String> {
+        Err("Este núcleo não oferece estados salvos.".into())
+    }
+
+    fn load_state(&mut self, _bytes: &[u8]) -> Result<(), String> {
+        Err("Este núcleo não oferece estados salvos.".into())
+    }
 
     /// Drains and returns any bytes written to the serial output port, if supported.
     fn take_serial_output(&mut self) -> Vec<u8> {

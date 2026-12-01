@@ -1117,6 +1117,9 @@ dependencies = [
 [[package]]
 name = "emu-core"
 version = "0.1.0"
+dependencies = [
+ "serde",
+]
 
 [[package]]
 name = "emu-frontend"
@@ -1126,6 +1129,7 @@ dependencies = [
  "eframe",
  "emu-core",
  "emu-gb",
+ "emu-snes",
  "image",
  "rfd",
  "serde",
@@ -1137,6 +1141,18 @@ name = "emu-gb"
 version = "0.1.0"
 dependencies = [
  "emu-core",
+ "serde",
+ "toml",
+]
+
+[[package]]
+name = "emu-snes"
+version = "0.1.0"
+dependencies = [
+ "emu-core",
+ "serde",
+ "snes-apu",
+ "toml",
 ]
 
 [[package]]
@@ -3202,6 +3218,19 @@ checksum = "dd538fb6910ac1099850255cf94a94df6551fbdd602454387d0adb2d1ca6dead"
 dependencies = [
  "serde",
 ]
+
+[[package]]
+name = "snes-apu"
+version = "0.1.12"
+dependencies = [
+ "spc",
+]
+
+[[package]]
+name = "spc"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "de5279aa54689fb2e62630bfedcdb158eb0dd26e65036cf4773e54031949fa74"
 
 [[package]]
 name = "spirv"

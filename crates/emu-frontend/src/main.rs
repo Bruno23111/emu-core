@@ -3,6 +3,7 @@
 mod app;
 mod audio;
 mod config;
+mod game_state;
 
 use std::env;
 use std::fs;
@@ -14,6 +15,7 @@ use std::sync::Arc;
 use eframe::egui;
 use emu_core::{EmulatorCore, RGBA_BYTES_PER_PIXEL};
 use emu_gb::GameBoy;
+use emu_snes::Snes;
 
 use crate::app::EmuApp;
 
@@ -119,16 +121,26 @@ fn run_headless(rom_path: &PathBuf, frames: u64, dump_ppm: Option<&str>) {
         }
     };
 
-    let mut gb = GameBoy::new();
-    if let Err(err) = gb.load_rom(&rom_bytes) {
+    let is_snes = rom_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("sfc") || e.eq_ignore_ascii_case("smc"));
+
+    let mut core: Box<dyn EmulatorCore> = if is_snes {
+        Box::new(Snes::new())
+    } else {
+        Box::new(GameBoy::new())
+    };
+    if let Err(err) = core.load_rom(&rom_bytes) {
         eprintln!("Erro ao carregar ROM: {}", err);
         process::exit(1);
     }
 
     let mut stdout = io::stdout().lock();
     for _ in 0..frames {
-        gb.step_frame();
-        let serial = gb.take_serial_output();
+        core.step_frame();
+        let _ = core.take_audio_samples();
+        let serial = core.take_serial_output();
         if !serial.is_empty() {
             let text = String::from_utf8_lossy(&serial);
             if let Err(err) = write!(stdout, "{}", text) {
@@ -140,7 +152,7 @@ fn run_headless(rom_path: &PathBuf, frames: u64, dump_ppm: Option<&str>) {
     }
 
     if let Some(ppm_path) = dump_ppm {
-        if let Err(err) = write_ppm(ppm_path, &gb) {
+        if let Err(err) = write_ppm(ppm_path, core.as_ref()) {
             eprintln!("Erro ao salvar PPM '{}': {}", ppm_path, err);
             process::exit(1);
         }

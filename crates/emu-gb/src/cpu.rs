@@ -6,7 +6,7 @@ const FLAG_H: u8 = 0b0010_0000;
 const FLAG_C: u8 = 0b0001_0000;
 
 /// Sharp LR35902 (SM83) CPU for the classic Game Boy (DMG).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct Cpu {
     pub a: u8,
     pub f: u8,

@@ -6,6 +6,7 @@ edition = "2021"
 [dependencies]
 emu-core = { path = "../emu-core" }
 emu-gb = { path = "../emu-gb" }
+emu-snes = { path = "../emu-snes" }
 eframe = "0.29"
 cpal = "0.15"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
