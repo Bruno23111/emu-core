@@ -1,0 +1,7 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/emu-core",
+    "crates/emu-gb",
+    "crates/emu-frontend",
+]

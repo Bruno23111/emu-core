@@ -1,0 +1,7 @@
+/target/
+/covers/
+/emu_config.toml
+*.ppm
+*.sav
+*.gb
+*.gbc

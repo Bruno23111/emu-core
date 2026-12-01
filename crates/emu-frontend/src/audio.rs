@@ -1,0 +1,123 @@
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
+
+use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+
+const SOURCE_SAMPLE_RATE: f64 = 44_100.0;
+const MAX_BUFFER_FRAMES: usize = 8192;
+
+/// Real-time stereo audio output stream backed by `cpal`.
+pub struct AudioOutput {
+    _stream: Option<cpal::Stream>,
+    queue: Arc<Mutex<VecDeque<(f32, f32)>>>,
+    volume_bits: Arc<AtomicU32>,
+}
+
+impl AudioOutput {
+    pub fn new(initial_volume: f32) -> Self {
+        let queue = Arc::new(Mutex::new(VecDeque::with_capacity(MAX_BUFFER_FRAMES)));
+        let volume_bits = Arc::new(AtomicU32::new(initial_volume.clamp(0.0, 1.0).to_bits()));
+
+        let stream = Self::init_stream(Arc::clone(&queue), Arc::clone(&volume_bits))
+            .map_err(|err| eprintln!("Aviso de áudio (seguindo sem som): {}", err))
+            .ok();
+
+        Self {
+            _stream: stream,
+            queue,
+            volume_bits,
+        }
+    }
+
+    pub fn set_volume(&self, volume: f32) {
+        self.volume_bits
+            .store(volume.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
+    }
+
+    pub fn push_samples(&self, interleaved_stereo: &[f32]) {
+        if self._stream.is_none() || interleaved_stereo.is_empty() {
+            return;
+        }
+        if let Ok(mut q) = self.queue.lock() {
+            for pair in interleaved_stereo.chunks_exact(2) {
+                if q.len() >= MAX_BUFFER_FRAMES {
+                    q.pop_front();
+                }
+                q.push_back((pair[0], pair[1]));
+            }
+        }
+    }
+
+    pub fn clear(&self) {
+        if let Ok(mut q) = self.queue.lock() {
+            q.clear();
+        }
+    }
+
+    fn init_stream(
+        queue: Arc<Mutex<VecDeque<(f32, f32)>>>,
+        volume_bits: Arc<AtomicU32>,
+    ) -> Result<cpal::Stream, String> {
+        let host = cpal::default_host();
+        let device = host
+            .default_output_device()
+            .ok_or_else(|| "Nenhum dispositivo de saída de áudio encontrado".to_string())?;
+        let supported = device
+            .default_output_config()
+            .map_err(|e| format!("Falha ao obter configuração de áudio: {}", e))?;
+
+        let device_rate = supported.sample_rate().0 as f64;
+        let channels = supported.channels() as usize;
+        let config: cpal::StreamConfig = supported.into();
+
+        // Nearest/linear step ratio from 44.1 kHz source to device sample rate.
+        let step_ratio = SOURCE_SAMPLE_RATE / device_rate.max(1.0);
+        let mut phase = 0.0f64;
+        let mut current = (0.0f32, 0.0f32);
+
+        let stream = device
+            .build_output_stream(
+                &config,
+                move |data: &mut [f32], _| {
+                    let vol = f32::from_bits(volume_bits.load(Ordering::Relaxed));
+                    let mut q = match queue.lock() {
+                        Ok(guard) => guard,
+                        Err(_) => {
+                            data.fill(0.0);
+                            return;
+                        }
+                    };
+
+                    for frame in data.chunks_mut(channels) {
+                        while phase >= 1.0 {
+                            phase -= 1.0;
+                            current = q.pop_front().unwrap_or((0.0, 0.0));
+                        }
+                        phase += step_ratio;
+
+                        let l = (current.0 * vol).clamp(-1.0, 1.0);
+                        let r = (current.1 * vol).clamp(-1.0, 1.0);
+                        if channels == 1 {
+                            frame[0] = (l + r) * 0.5;
+                        } else {
+                            frame[0] = l;
+                            frame[1] = r;
+                            for ch in frame.iter_mut().skip(2) {
+                                *ch = 0.0;
+                            }
+                        }
+                    }
+                },
+                |err| eprintln!("Erro na stream de áudio: {}", err),
+                None,
+            )
+            .map_err(|e| format!("Falha ao criar stream de áudio: {}", e))?;
+
+        stream
+            .play()
+            .map_err(|e| format!("Falha ao iniciar reprodução de áudio: {}", e))?;
+
+        Ok(stream)
+    }
+}

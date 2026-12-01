@@ -1,0 +1,14 @@
+[package]
+name = "emu-frontend"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+emu-core = { path = "../emu-core" }
+emu-gb = { path = "../emu-gb" }
+eframe = "0.29"
+cpal = "0.15"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+rfd = "0.15"
+serde = { version = "1", features = ["derive"] }
+toml = "0.8"

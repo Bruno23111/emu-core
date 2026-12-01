@@ -1,0 +1,159 @@
+#![forbid(unsafe_code)]
+
+mod app;
+mod audio;
+mod config;
+
+use std::env;
+use std::fs;
+use std::io::{self, Write};
+use std::path::PathBuf;
+use std::process;
+use std::sync::Arc;
+
+use eframe::egui;
+use emu_core::{EmulatorCore, RGBA_BYTES_PER_PIXEL};
+use emu_gb::GameBoy;
+
+use crate::app::EmuApp;
+
+const DEFAULT_HEADLESS_FRAMES: u64 = 60;
+
+fn main() {
+    let args: Vec<String> = env::args().collect();
+    let mut rom_path: Option<PathBuf> = None;
+    let mut headless_frames: Option<u64> = None;
+    let mut dump_ppm: Option<String> = None;
+
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--dump-ppm" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("Falta o caminho após --dump-ppm");
+                    process::exit(1);
+                }
+                dump_ppm = Some(args[i].clone());
+                if headless_frames.is_none() {
+                    headless_frames = Some(DEFAULT_HEADLESS_FRAMES);
+                }
+            }
+            "--headless" => {
+                if headless_frames.is_none() {
+                    headless_frames = Some(DEFAULT_HEADLESS_FRAMES);
+                }
+            }
+            arg if rom_path.is_none() => {
+                rom_path = Some(PathBuf::from(arg));
+            }
+            arg => match arg.parse::<u64>() {
+                Ok(n) => headless_frames = Some(n),
+                Err(err) => {
+                    eprintln!("Número de frames inválido '{}': {}", arg, err);
+                    process::exit(1);
+                }
+            },
+        }
+        i += 1;
+    }
+
+    if let Some(frames) = headless_frames {
+        let Some(path) = rom_path else {
+            eprintln!(
+                "Uso headless: {} <rom.gb> [frames] [--dump-ppm <saida.ppm>]",
+                args[0]
+            );
+            process::exit(1);
+        };
+        run_headless(&path, frames, dump_ppm.as_deref());
+    } else {
+        run_gui(rom_path);
+    }
+}
+
+fn run_gui(initial_rom: Option<PathBuf>) {
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_inner_size([1240.0, 760.0])
+        .with_min_inner_size([920.0, 600.0])
+        .with_title("EMU-CORE — Multi-Emulator Platform");
+
+    if let Some(icon) = load_window_icon() {
+        viewport = viewport.with_icon(Arc::new(icon));
+    }
+
+    let options = eframe::NativeOptions {
+        viewport,
+        ..Default::default()
+    };
+
+    if let Err(err) = eframe::run_native(
+        "EMU-CORE",
+        options,
+        Box::new(move |cc| Ok(Box::new(EmuApp::new(cc, initial_rom)))),
+    ) {
+        eprintln!("Erro ao iniciar interface gráfica: {}", err);
+        process::exit(1);
+    }
+}
+
+fn load_window_icon() -> Option<egui::IconData> {
+    let bytes = include_bytes!("../assets/icon.png");
+    let img = image::load_from_memory(bytes)
+        .ok()?
+        .resize_exact(64, 64, image::imageops::FilterType::Lanczos3);
+    let rgba = img.to_rgba8();
+    Some(egui::IconData {
+        rgba: rgba.into_raw(),
+        width: 64,
+        height: 64,
+    })
+}
+
+fn run_headless(rom_path: &PathBuf, frames: u64, dump_ppm: Option<&str>) {
+    let rom_bytes = match fs::read(rom_path) {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            eprintln!("Erro ao ler ROM '{}': {}", rom_path.display(), err);
+            process::exit(1);
+        }
+    };
+
+    let mut gb = GameBoy::new();
+    if let Err(err) = gb.load_rom(&rom_bytes) {
+        eprintln!("Erro ao carregar ROM: {}", err);
+        process::exit(1);
+    }
+
+    let mut stdout = io::stdout().lock();
+    for _ in 0..frames {
+        gb.step_frame();
+        let serial = gb.take_serial_output();
+        if !serial.is_empty() {
+            let text = String::from_utf8_lossy(&serial);
+            if let Err(err) = write!(stdout, "{}", text) {
+                eprintln!("Erro ao escrever no stdout: {}", err);
+                process::exit(1);
+            }
+            let _ = stdout.flush();
+        }
+    }
+
+    if let Some(ppm_path) = dump_ppm {
+        if let Err(err) = write_ppm(ppm_path, &gb) {
+            eprintln!("Erro ao salvar PPM '{}': {}", ppm_path, err);
+            process::exit(1);
+        }
+    }
+}
+
+fn write_ppm(path: &str, core: &dyn EmulatorCore) -> io::Result<()> {
+    let spec = core.video_spec();
+    let rgba = core.framebuffer_rgba();
+    let mut file = fs::File::create(path)?;
+    writeln!(file, "P6\n{} {}\n255", spec.width, spec.height)?;
+    for pixel in rgba.chunks_exact(RGBA_BYTES_PER_PIXEL) {
+        file.write_all(&pixel[..3])?;
+    }
+    Ok(())
+}
