@@ -377,7 +377,10 @@ impl Gpu {
         }
         let edges = [(b, c), (c, a), (a, b)];
         let inclusive = edges.map(|(start, end)| end.1 < start.1 || (end.1 == start.1 && end.0 > start.0));
-        let area = area.abs();
+        let area = area.unsigned_abs();
+        // Each interpolation uses the same denominator. A reciprocal rounded
+        // down gives the exact integer quotient after at most one correction.
+        let reciprocal = (1_u64 << 32) / u64::from(area);
         let left = min_x.max(self.draw_min.0);
         let right = max_x.min(self.draw_max.0);
         let top = min_y.max(self.draw_min.1);
@@ -399,7 +402,11 @@ impl Gpu {
                     continue;
                 }
                 let interpolate = |values: [u8; 3]| {
-                    (weights.into_iter().zip(values).map(|(weight, value)| weight * i32::from(value)).sum::<i32>() / area) as u8
+                    let numerator = weights.into_iter().zip(values)
+                        .map(|(weight, value)| weight as u32 * u32::from(value))
+                        .sum::<u32>();
+                    let estimate = ((u64::from(numerator) * reciprocal) >> 32) as u32;
+                    (estimate + u32::from(numerator - estimate * area >= area)) as u8
                 };
                 let shade = if shaded {
                     [0, 8, 16].into_iter().fold(0, |color, shift| {

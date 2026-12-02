@@ -17,6 +17,8 @@ use joy::Joy;
 use spu::Spu;
 use timers::Timers;
 
+pub const CPU_CLOCK_HZ: u32 = 33_868_800;
+
 const RAM_SIZE: usize = 2 * 1024 * 1024;
 const HEADER_SIZE: usize = 0x800;
 const BIOS_SIZE: usize = 512 * 1024;
@@ -197,19 +199,16 @@ impl Ps1 {
         self.gpu.display_size()
     }
 
-    pub fn frame_rate(&self) -> f64 {
-        if self.gpu.timing().0 { 50.0 } else { 59.94 }
-    }
-
-    /// Run through the next vertical blank, with a bound on work per call.
-    pub fn run_frame(&mut self) -> Result<(), Error> {
-        for _ in 0..1_000_000 {
+    /// Run through the next vertical blank and return the elapsed emulated CPU clocks.
+    pub fn run_frame(&mut self) -> Result<u32, Error> {
+        const LIMIT: u32 = 1_000_000;
+        for clocks in 1..=LIMIT {
             self.step()?;
             if self.reached_vblank {
-                break;
+                return Ok(clocks);
             }
         }
-        Ok(())
+        Ok(LIMIT)
     }
 
     /// Drain interleaved stereo PCM at 44.1 kHz.
@@ -229,6 +228,43 @@ impl Ps1 {
         (self.cop0[STATUS], self.cop0[CAUSE], self.cop0[EPC])
     }
 
+    pub fn describe_fault(&self, error: Error) -> String {
+        let pc = self.pc;
+        let opcode = if pc & 3 != 0 {
+            None
+        } else if Self::is_ram(pc) {
+            Some(read_le(&self.ram, Self::ram_index(pc), 4))
+        } else if let Ok(Some(offset)) = Self::bios_offset(pc, 4) {
+            self.bios.as_ref().map(|bios| read_le(bios, offset, 4))
+        } else if let Ok(Some(offset)) = Self::scratch_offset(pc, 4) {
+            Some(read_le(&self.scratchpad, offset, 4))
+        } else {
+            None
+        };
+        let (sr, cause, epc) = self.exception_state();
+        let mut message = format!("PC={pc:#010x} | {error}");
+        if let Some(opcode) = opcode {
+            use std::fmt::Write;
+            let _ = write!(message, " | opcode={opcode:#010x}");
+            if matches!(error, Error::UnmappedAddress(_) | Error::UnalignedAddress(_)) {
+                let access = match opcode >> 26 {
+                    0x20 | 0x24 => Some("leitura de 8 bits"),
+                    0x21 | 0x25 => Some("leitura de 16 bits"),
+                    0x22 | 0x23 | 0x26 | 0x32 => Some("leitura de palavra"),
+                    0x28 => Some("escrita de 8 bits"),
+                    0x29 => Some("escrita de 16 bits"),
+                    0x2a | 0x2b | 0x2e | 0x3a => Some("escrita de palavra"),
+                    _ => None,
+                };
+                if let Some(access) = access {
+                    let _ = write!(message, " ({access})");
+                }
+            }
+        }
+        message.push_str(&format!(" | SR={sr:#010x} CAUSE={cause:#010x} EPC={epc:#010x}"));
+        message
+    }
+
     pub fn step(&mut self) -> Result<(), Error> {
         if self.spu.tick() {
             self.irq_status |= 1 << 9;
@@ -240,9 +276,7 @@ impl Ps1 {
         let video_irq = self.timers.tick(pal, pixel_divider);
         self.reached_vblank = video_irq & 1 != 0;
         self.irq_status |= video_irq;
-        let cd_irq = self.cdrom.irq();
-        self.cdrom.tick();
-        if !cd_irq && self.cdrom.irq() {
+        if self.cdrom.tick() {
             self.irq_status |= 1 << 2;
         }
         let irq = u32::from(self.irq_status & self.irq_mask != 0) << 10;
@@ -499,6 +533,7 @@ impl Ps1 {
         Ok(())
     }
 
+    #[inline]
     fn store(&mut self, address: u32, width: usize, value: u32) -> Result<(), Error> {
         if Self::is_ram(address) {
             let offset = Self::ram_offset(address, width)?;
@@ -508,6 +543,11 @@ impl Ps1 {
             }
             return Ok(());
         }
+        self.store_mapped(address, width, value)
+    }
+
+    #[inline(never)]
+    fn store_mapped(&mut self, address: u32, width: usize, value: u32) -> Result<(), Error> {
         if address == 0xfffe_0130 && width == 4 {
             self.cache_control = value;
             return Ok(());
@@ -553,7 +593,7 @@ impl Ps1 {
                     return Ok(());
                 }
                 (0x1f80_2041, 1) => return Ok(()), // External POST display is absent.
-                (0x1f80_1c00..=0x1f80_1dfe, 2 | 4) if physical as usize % width == 0 => {
+                (0x1f80_1c00..=0x1f80_1dfe, 2 | 4) if physical as usize & (width - 1) == 0 => {
                     let offset = (physical - 0x1f80_1c00) as usize;
                     self.spu.write(offset, value as u16);
                     if width == 4 {
@@ -571,7 +611,7 @@ impl Ps1 {
             }
         }
         let offset = Self::scratch_offset(address, width)?.ok_or_else(|| {
-            if address as usize % width != 0 { Error::UnalignedAddress(address) }
+            if address as usize & (width - 1) != 0 { Error::UnalignedAddress(address) }
             else { Error::UnmappedAddress(address) }
         })?;
         self.scratchpad[offset..offset + width].copy_from_slice(&value.to_le_bytes()[..width]);
@@ -616,13 +656,13 @@ impl Ps1 {
                 }
                 (0x1f80_1810, 4) => return Ok(self.gpu.read_data()),
                 (0x1f80_1814, 4) => return Ok(self.gpu.status(&self.timers)),
-                (0x1f80_1c00..=0x1f80_1dfe, 2 | 4) if physical as usize % width == 0 => {
+                (0x1f80_1c00..=0x1f80_1e5e, 2 | 4) if physical as usize & (width - 1) == 0 => {
                     let offset = (physical - 0x1f80_1c00) as usize;
                     let low = u32::from(self.spu.read(offset));
                     let high = if width == 4 { u32::from(self.spu.read(offset + 2)) } else { 0 };
                     return Ok(low | high << 16);
                 }
-                (0x1f80_2080..=0x1f80_2083, 1 | 2 | 4) if physical as usize % width == 0 => {
+                (0x1f80_2080..=0x1f80_2083, 1 | 2 | 4) if physical as usize & (width - 1) == 0 => {
                     return Ok(u32::MAX >> (32 - width * 8));
                 }
                 _ => {}
@@ -635,7 +675,7 @@ impl Ps1 {
         if let Some(offset) = Self::scratch_offset(address, width)? {
             return Ok(read_le(&self.scratchpad, offset, width));
         }
-        if address as usize % width != 0 {
+        if address as usize & (width - 1) != 0 {
             Err(Error::UnalignedAddress(address))
         } else {
             Err(Error::UnmappedAddress(address))
@@ -656,7 +696,7 @@ impl Ps1 {
             0x1fc0_0000..=0x1fc7_ffff |
             0x9fc0_0000..=0x9fc7_ffff |
             0xbfc0_0000..=0xbfc7_ffff => {
-                if address as usize % width != 0 {
+                if address as usize & (width - 1) != 0 {
                     return Err(Error::UnalignedAddress(address));
                 }
                 Ok(Some(address as usize & (BIOS_SIZE - 1)))
@@ -668,7 +708,7 @@ impl Ps1 {
     fn scratch_offset(address: u32, width: usize) -> Result<Option<usize>, Error> {
         match address {
             0x1f80_0000..=0x1f80_03ff | 0x9f80_0000..=0x9f80_03ff => {
-                if address as usize % width != 0 {
+                if address as usize & (width - 1) != 0 {
                     return Err(Error::UnalignedAddress(address));
                 }
                 Ok(Some(address as usize & 0x3ff))
@@ -689,7 +729,7 @@ impl Ps1 {
 
     #[inline]
     fn ram_offset(address: u32, width: usize) -> Result<usize, Error> {
-        if address as usize % width != 0 {
+        if address as usize & (width - 1) != 0 {
             return Err(Error::UnalignedAddress(address));
         }
         if !Self::is_ram(address) {

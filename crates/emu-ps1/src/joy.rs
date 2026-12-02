@@ -63,6 +63,7 @@ impl Joy {
         Some(())
     }
 
+    #[inline]
     pub fn tick(&mut self) -> bool {
         self.ack_pulse = self.ack_pulse.saturating_sub(1);
         if let Some((clocks, byte, ack)) = self.pending {

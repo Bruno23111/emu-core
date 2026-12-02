@@ -1,3 +1,8 @@
+use crate::CPU_CLOCK_HZ;
+
+const NTSC_GPU_CLOCK_HZ: u32 = 53_693_175;
+const PAL_GPU_CLOCK_HZ: u32 = 53_203_425;
+
 const IRQ_IDLE: u16 = 1 << 10;
 const REACHED_TARGET: u16 = 1 << 11;
 const REACHED_MAX: u16 = 1 << 12;
@@ -64,7 +69,7 @@ impl Timer {
 pub(crate) struct Timers {
     timers: [Timer; 3],
     cpu_divider: u8,
-    gpu_fraction: u8,
+    gpu_fraction: u32,
     gpu_dot: u16,
     line: u16,
     odd_field: bool,
@@ -95,16 +100,19 @@ impl Timers {
         (!interlace || self.odd_field, odd_line)
     }
 
+    #[inline]
     pub fn tick(&mut self, pal: bool, pixel_divider: u8) -> u16 {
         // One CPU clock per instruction until the CPU has cycle accounting.
         let (line_clocks, lines, visible_lines) = if pal { (3406, 314, 288) } else { (3413, 263, 240) };
         let hblank_start = line_clocks - 640;
-        // The GPU advances either one or two dots per CPU clock (11:7).
-        let dots = if self.gpu_fraction >= 3 {
-            self.gpu_fraction -= 3;
+        // Keep the video oscillators in the same time base as the 44.1 kHz SPU.
+        let gpu_clock = if pal { PAL_GPU_CLOCK_HZ } else { NTSC_GPU_CLOCK_HZ };
+        self.gpu_fraction += gpu_clock;
+        let dots = if self.gpu_fraction >= 2 * CPU_CLOCK_HZ {
+            self.gpu_fraction -= 2 * CPU_CLOCK_HZ;
             2
         } else {
-            self.gpu_fraction += 4;
+            self.gpu_fraction -= CPU_CLOCK_HZ;
             1
         };
         let first_phase = self.pixel_phase + 1;

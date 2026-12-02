@@ -5,6 +5,7 @@ use voice::{Voice, Volume};
 const RAM_WORDS: usize = 256 * 1024;
 const VOICES: usize = 24;
 const REGISTERS: usize = 0x200 / 2;
+const VOICE_VOLUME_CURRENT: usize = 0x200;
 const MAIN_VOLUME: usize = 0x180 / 2;
 const KEY_ON: usize = 0x188 / 2;
 const KEY_OFF: usize = 0x18c / 2;
@@ -55,6 +56,11 @@ impl Spu {
     }
 
     pub fn read(&self, offset: usize) -> u16 {
+        if let Some(word) = offset.checked_sub(VOICE_VOLUME_CURRENT).filter(|&offset| offset < VOICES * 4) {
+            let voice = word / 4;
+            let side = (word % 4) / 2;
+            return self.voice_volumes[voice][side].current();
+        }
         let index = offset / 2;
         if index < VOICES * 8 {
             let voice = &self.voices[index / 8];
@@ -129,6 +135,7 @@ impl Spu {
         self.registers[index] = value;
     }
 
+    #[inline]
     pub fn tick(&mut self) -> bool {
         self.sample_clock += 1;
         if self.sample_clock == SAMPLE_CLOCKS {

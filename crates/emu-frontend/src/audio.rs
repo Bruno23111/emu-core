@@ -39,18 +39,18 @@ impl AudioSink {
 
 impl AudioOutput {
     pub fn new(initial_volume: f32) -> Self {
-        Self::with_start_buffer(initial_volume, START_BUFFER_FRAMES)
+        Self::with_start_buffer(initial_volume, START_BUFFER_FRAMES, false)
     }
 
     pub(crate) fn ps1(initial_volume: f32) -> Self {
-        Self::with_start_buffer(initial_volume, 2646) // 60 ms at 44.1 kHz.
+        Self::with_start_buffer(initial_volume, 2646, true) // 60 ms at 44.1 kHz.
     }
 
-    fn with_start_buffer(initial_volume: f32, start_buffer_frames: usize) -> Self {
+    fn with_start_buffer(initial_volume: f32, start_buffer_frames: usize, follow_source_clock: bool) -> Self {
         let queue = Arc::new(Mutex::new(VecDeque::with_capacity(MAX_BUFFER_FRAMES)));
         let volume_bits = Arc::new(AtomicU32::new(initial_volume.clamp(0.0, 1.0).to_bits()));
 
-        let stream = Self::init_stream(Arc::clone(&queue), Arc::clone(&volume_bits), start_buffer_frames)
+        let stream = Self::init_stream(Arc::clone(&queue), Arc::clone(&volume_bits), start_buffer_frames, follow_source_clock)
             .map_err(|err| eprintln!("Aviso de áudio (seguindo sem som): {}", err))
             .ok();
 
@@ -84,6 +84,7 @@ impl AudioOutput {
         queue: Arc<Mutex<VecDeque<(f32, f32)>>>,
         volume_bits: Arc<AtomicU32>,
         start_buffer_frames: usize,
+        follow_source_clock: bool,
     ) -> Result<cpal::Stream, String> {
         let host = cpal::default_host();
         let device = host
@@ -100,6 +101,7 @@ impl AudioOutput {
         let step_ratio = SOURCE_SAMPLE_RATE / device_rate.max(1.0);
         let mut phase = 0.0f64;
         let mut playing = false;
+        let mut correction = 0.0_f64;
 
         let stream = device
             .build_output_stream(
@@ -114,8 +116,22 @@ impl AudioOutput {
                         }
                     };
 
+                    let mut resume_at = start_buffer_frames;
+                    if follow_source_clock {
+                        let block_frames = data.len() / channels;
+                        let block_source_frames = (block_frames as f64 * step_ratio).ceil() as usize;
+                        resume_at = resume_at.max(block_source_frames + 2).min(MAX_BUFFER_FRAMES);
+                        let target = resume_at.max(block_source_frames + start_buffer_frames / 2);
+                        // The emulated GPU and the audio device have separate clocks.
+                        // Follow slow drift without dropping or repeating blocks.
+                        let error = (q.len() as f64 - target as f64) / target as f64;
+                        let desired = (error * 0.01).clamp(-0.005, 0.005);
+                        correction += (desired - correction) * 0.04;
+                    }
+                    let step = step_ratio * (1.0 + correction);
+
                     for frame in data.chunks_mut(channels) {
-                        if !playing && q.len() >= start_buffer_frames {
+                        if !playing && q.len() >= resume_at {
                             playing = true;
                         }
                         if !playing || q.len() < 2 {
@@ -129,7 +145,7 @@ impl AudioOutput {
                         let fraction = phase as f32;
                         let left = current.0 + (next.0 - current.0) * fraction;
                         let right = current.1 + (next.1 - current.1) * fraction;
-                        phase += step_ratio;
+                        phase += step;
                         while phase >= 1.0 {
                             phase -= 1.0;
                             q.pop_front();

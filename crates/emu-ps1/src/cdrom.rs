@@ -105,19 +105,41 @@ impl CdRom {
         Some(u32::from_le_bytes(bytes))
     }
 
-    pub fn tick(&mut self) {
-        if let Some(reply) = self.replies.front_mut() {
+    #[inline]
+    pub fn tick(&mut self) -> bool {
+        let reply_due = if let Some(reply) = self.replies.front_mut() {
             reply.clocks_left = reply.clocks_left.saturating_sub(1);
+            reply.clocks_left == 0 && self.irq_flags == 0
+        } else {
+            false
+        };
+        let sector = if let Some(lba) = self.next_sector {
+            if self.countdown == 0 {
+                (self.irq_flags == 0 && self.data.is_empty()).then_some(lba)
+            } else {
+                self.countdown -= 1;
+                None
+            }
+        } else {
+            None
+        };
+        if !reply_due && sector.is_none() {
+            return false;
         }
-        self.publish_reply();
-        let Some(lba) = self.next_sector else { return };
-        if self.countdown != 0 {
-            self.countdown -= 1;
-            return;
+        let irq = self.irq();
+        if reply_due {
+            self.publish_reply();
         }
-        if self.irq_flags != 0 || !self.data.is_empty() {
-            return;
+        if let Some(lba) = sector {
+            if self.irq_flags == 0 {
+                self.read_sector(lba);
+            }
         }
+        !irq && self.irq()
+    }
+
+    #[inline(never)]
+    fn read_sector(&mut self, lba: u32) {
         let result = self.disc.as_mut().map(|disc| disc.read_raw_sector(lba));
         match result {
             Some(Ok(raw)) => {

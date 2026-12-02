@@ -1,6 +1,6 @@
 use crate::{audio::{AudioOutput, AudioSink}, config::AppConfig};
 use eframe::egui::{self, Color32, Key};
-use emu_ps1::{disc::Disc, Ps1};
+use emu_ps1::{disc::Disc, Ps1, CPU_CLOCK_HZ};
 use gilrs::{Axis, Button, EventType, GamepadId, Gilrs};
 use std::path::Path;
 use std::sync::{Arc, Mutex, atomic::{AtomicBool, AtomicU16, Ordering}};
@@ -99,8 +99,11 @@ fn emulate(mut machine: Ps1, shared: Arc<Shared>, audio: AudioSink, ctx: egui::C
         }
 
         machine.set_pad_buttons(shared.buttons.load(Ordering::Relaxed));
-        let error = machine.run_frame().err()
-            .map(|error| format!("PC={:#010x} | {error}", machine.pc()));
+        let elapsed = machine.run_frame();
+        let error = elapsed.as_ref().err().map(|&error| machine.describe_fault(error));
+        if let Some(error) = &error {
+            eprintln!("PS1: {error}");
+        }
         machine.take_audio_samples(&mut samples);
         audio.push_samples(&samples);
         let debug = machine.take_debug_output();
@@ -109,7 +112,6 @@ fn emulate(mut machine: Ps1, shared: Arc<Shared>, audio: AudioSink, ctx: egui::C
         }
 
         let size = machine.render_rgb(&mut pixels);
-        let failed = error.is_some();
         if let Ok(mut output) = shared.output.lock() {
             // If the UI skipped a refresh, replace the old video frame.
             // Audio is queued independently so those samples are retained.
@@ -119,10 +121,8 @@ fn emulate(mut machine: Ps1, shared: Arc<Shared>, audio: AudioSink, ctx: egui::C
             output.error = error;
         }
         ctx.request_repaint();
-        if failed {
-            break;
-        }
-        let period = Duration::from_secs_f64(1.0 / machine.frame_rate());
+        let Ok(clocks) = elapsed else { break };
+        let period = Duration::from_secs_f64(f64::from(clocks) / f64::from(CPU_CLOCK_HZ));
         deadline += period;
         // Limit catch-up after a long OS stall. The core never skips emulated frames.
         let now = Instant::now();
@@ -238,7 +238,12 @@ impl Session {
         egui::TopBottomPanel::bottom("ps1_input").show(ctx, |ui| {
             ui.label("Setas: mover   Enter: Start   Z: cruz   X: círculo   C: quadrado   V: triângulo   F11: tela cheia   Esc: fechar");
             if let Some(error) = &self.error {
-                ui.colored_label(Color32::LIGHT_RED, error);
+                ui.horizontal_wrapped(|ui| {
+                    if ui.button("Copiar erro").clicked() {
+                        ctx.copy_text(error.clone());
+                    }
+                    ui.colored_label(Color32::LIGHT_RED, error);
+                });
             }
         });
         egui::CentralPanel::default().frame(egui::Frame::none().fill(Color32::BLACK)).show(ctx, |ui| {

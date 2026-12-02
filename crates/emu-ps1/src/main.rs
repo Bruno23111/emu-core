@@ -60,7 +60,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         if let Err(error) = machine.step() {
             eprint!("{}", String::from_utf8_lossy(&machine.take_debug_output()));
-            return Err(format!("Após {count} instruções, PC={:#010x}: {error}", machine.pc()).into());
+            return Err(format!("Após {count} instruções: {}", machine.describe_fault(error)).into());
         }
     }
     eprint!("{}", String::from_utf8_lossy(&machine.take_debug_output()));
