@@ -1,40 +1,32 @@
-# EMU-CORE
+# emu-core
 
-Plataforma multi-emulador modular escrita em **Rust**, começando pelo **Game Boy clássico (DMG)** e projetada para receber novos núcleos de consoles no futuro (SNES, Nintendo 64, Nintendo 3DS).
+![emu-core, uma central de emulação em Rust](docs/images/emu-core.png)
 
----
+Central de emulação em Rust para **Game Boy**, **Super Nintendo** e **PlayStation**. O projeto começou como um exercício para entender como Rust lida com memória e evoluiu para uma biblioteca que reúne três núcleos de emulação e pode ser navegada com teclado ou controle.
 
-## Arquitetura do Workspace
+## Interface
 
-- **`crates/emu-core`**: Contrato agnóstico de hardware (`EmulatorCore`, `JoypadState`, `VideoSpec`), sem dependências de janela, áudio ou sistema operacional.
-- **`crates/emu-gb`**: Núcleo de emulação do Game Boy (DMG):
-  - **CPU:** Sharp LR35902 (SM83) completa com prefixo `0xCB`, interrupções, `EI`/`DI`/`HALT` e estado pós-boot ROM.
-  - **PPU:** Renderização por scanline (`160x144` RGBA) com Background, Window, até 40 Sprites OAM (8x8 / 8x16), prioridades e interrupções `STAT`.
-  - **APU:** 4 canais de áudio (Pulse 1 + Sweep, Pulse 2, Wave + Wave RAM, Noise LFSR), Frame Sequencer a `512 Hz` e saída estéreo a `44.1 kHz`.
-  - **Barramento & Periféricos:** Mapa de 64 KiB, Timer (`DIV`/`TIMA`/`TMA`/`TAC`), Joypad (`0xFF00`), OAM DMA (`0xFF46`) e Porta Serial (`0xFF01`/`0xFF02`).
-  - **Cartuchos:** Suporte a **ROM-only**, **MBC1** e **MBC3** (bancos de ROM e RAM externa).
-- **`crates/emu-frontend`**:
-  - **Interface Gráfica (`eframe` / `egui` + `cpal` + `rfd`):** Hub de emulação com biblioteca de ROMs, captura automática de tela título para os cards, favoritos, busca, áudio em tempo real, seleção de paletas DMG, escala (`2x`/`4x`/`6x`), *Integer Scaling*, tela cheia (`F11`) e remapeamento de teclas persistido em `emu_config.toml`.
-  - **Modo Headless (CLI):** Execução sem janela imprimindo a saída da porta serial no `stdout` (ideal para ROMs de teste do Blargg) e exportação opcional de frames em `.ppm`.
+### Big Picture
 
----
+Modo em tela cheia com carrossel de capas, filtros por console e atalhos que mudam conforme o dispositivo usado. Use **F11** na biblioteca para abrir o modo. Navegue na horizontal com as setas, o direcional ou o analógico esquerdo. **Baixo** leva ao menu inferior e **Cima** volta aos jogos. Confirme com **Enter**, **A** no Xbox ou **cruz** no DualSense.
 
-## Como Executar
+![Big Picture com Crash Bandicoot selecionado no carrossel](docs/images/big-picture.png)
 
-### Interface Gráfica (Emulation Hub)
-```powershell
-cargo run -p emu-frontend
+### Biblioteca desktop
+
+Organize os jogos por console, busque por título e alterne entre grade e lista. A biblioteca também reúne favoritos e jogos recentes.
+
+![Biblioteca desktop do emu-core no modo grade](docs/images/biblioteca-desktop.png)
+
+## Como executar
+
+Na raiz do repositório:
+
+```bash
+cargo run --release -p emu-frontend
 ```
 
-Ou abrindo diretamente uma ROM:
-```powershell
-cargo run -p emu-frontend -- "caminho\para\jogo.gb"
-```
-
-### Biblioteca por console
-
-No frontend, clique em **Pasta** e selecione a pasta principal da biblioteca.
-O aplicativo busca jogos de Game Boy, SNES e arquivos CUE de PlayStation nas subpastas.
+Clique em **Pasta** e selecione a pasta principal da sua coleção. O aplicativo procura arquivos `.gb`, `.sfc`, `.smc` e `.cue` também nas subpastas. Use **Abrir ROM…** para selecionar um jogo individual.
 
 ```text
 Emulacao/
@@ -50,43 +42,42 @@ Emulacao/
         └── jogo.bin
 ```
 
-Para imagens de PS1 em BIN/CUE, mantenha o CUE junto dos arquivos BIN
-que ele referencia. Escolha **PlayStation** na biblioteca ou o ícone de disco no
-Big Picture e selecione o jogo. O frontend detecta automaticamente a OpenBIOS
-de 512 KiB em `PS1/BIOS/openbios.bin`. Você também pode escolher outra BIOS em
-**Configurações**. O caminho escolhido fica salvo e tem prioridade.
+### PlayStation
 
-O núcleo de PS1 é experimental. Use uma imagem BIN/CUE de faixa única e execute
-o frontend com `cargo run --release -p emu-frontend` para jogar. Cada jogo de PS1
-abre em uma janela dedicada. Pressione **Esc** para fechá-la e voltar à biblioteca.
+O núcleo é experimental e suporta imagens BIN/CUE de faixa única. Mantenha o CUE junto do BIN que ele referencia. O frontend detecta automaticamente uma OpenBIOS de 512 KiB em `PS1/BIOS/openbios.bin`. Também é possível indicar outro arquivo em **Configurações**. O caminho escolhido tem prioridade.
 
-### Modo Headless (Testes / Serial)
-```powershell
-cargo run -p emu-frontend -- "caminho\para\teste.gb" 120 --dump-ppm frame.ppm
-```
+Os jogos de PS1 abrem em uma janela dedicada. **F11** alterna a tela cheia e **Esc** fecha a janela do jogo. A primeira fase de Crash Bandicoot foi validada com vídeo, controle e áudio estéreo. A compatibilidade varia por jogo, e o memory card ainda não foi implementado.
 
 ### Estados salvos do SNES
 
-Durante o jogo, abra o menu **Estado** ou use **F5** para salvar e **F8** para carregar.
-Cada ROM tem um slot na pasta `save-states/` do diretório de execução.
-Salvar novamente substitui o slot da ROM. Para continuar depois de fechar o app, abra a mesma ROM e pressione **F8**.
+Use **F5** para salvar e **F8** para carregar, ou abra o menu **Estado** durante o jogo. Cada ROM tem um slot em `save-states/`, no diretório de execução. Salvar novamente substitui o estado anterior.
 
-### Testes Unitários
-```powershell
-cargo test
+## Arquitetura
+
+| Crate | Responsabilidade |
+| --- | --- |
+| [emu-core](crates/emu-core/) | Contrato comum de emulação para os núcleos de cartucho, incluindo vídeo e controles. |
+| [emu-gb](crates/emu-gb/) | Game Boy clássico (DMG), com CPU LR35902, renderização por linha, áudio de quatro canais e cartuchos ROM-only, MBC1 e MBC3. |
+| [emu-snes](crates/emu-snes/) | Super Nintendo, com CPU 65C816, vídeo, áudio e estados salvos. |
+| [emu-ps1](crates/emu-ps1/) | Núcleo autoral de PlayStation, com CPU MIPS, GTE, GPU, SPU, leitor de CD e controle digital. |
+| [emu-frontend](crates/emu-frontend/) | Interface em egui, biblioteca, Big Picture, saída de áudio via cpal e suporte a controles via GilRs. |
+
+### Execução sem interface
+
+Execute uma ROM de Game Boy por 120 quadros, com saída serial no terminal e exportação de imagem em PPM:
+
+```bash
+cargo run --release -p emu-frontend -- "caminho/para/teste.gb" 120 --dump-ppm frame.ppm
 ```
 
----
+Para iniciar o núcleo de PS1 com BIOS e disco e executar um número determinado de instruções:
 
-## Controles Padrão
+```bash
+cargo run --release -p emu-ps1 -- --boot "caminho/para/openbios.bin" "caminho/para/jogo.cue" 1000000
+```
 
-| Botão Game Boy | Tecla Padrão |
-| :--- | :--- |
-| **D-Pad** | Setas (`Up`, `Down`, `Left`, `Right`) |
-| **A** | `Z` |
-| **B** | `X` |
-| **Start** | `Enter` |
-| **Select** | `Shift` / `Backspace` |
-| **Tela Cheia** | `F11` (`Esc` para sair) |
+Para executar os testes do workspace:
 
-*(Todas as teclas de controle podem ser remapeadas diretamente na aba **CONTROLLERS** da interface.)*
+```bash
+cargo test
+```
