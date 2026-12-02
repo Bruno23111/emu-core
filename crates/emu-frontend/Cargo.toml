@@ -7,6 +7,7 @@ edition = "2021"
 emu-core = { path = "../emu-core" }
 emu-gb = { path = "../emu-gb" }
 emu-snes = { path = "../emu-snes" }
+emu-ps1 = { path = "../emu-ps1" }
 eframe = "0.29"
 cpal = "0.15"
 gilrs = "0.11"

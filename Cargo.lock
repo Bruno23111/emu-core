@@ -1129,6 +1129,7 @@ dependencies = [
  "eframe",
  "emu-core",
  "emu-gb",
+ "emu-ps1",
  "emu-snes",
  "gilrs",
  "image",
@@ -1145,6 +1146,10 @@ dependencies = [
  "serde",
  "toml",
 ]
+
+[[package]]
+name = "emu-ps1"
+version = "0.1.0"
 
 [[package]]
 name = "emu-snes"

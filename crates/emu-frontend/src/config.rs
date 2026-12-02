@@ -207,6 +207,7 @@ impl KeyBindings {
 #[serde(default)]
 pub struct AppConfig {
     pub roms_folder: Option<PathBuf>,
+    pub ps1_bios: Option<PathBuf>,
     pub recent_roms: Vec<PathBuf>,
     pub favorites: Vec<PathBuf>,
     pub box_art: std::collections::BTreeMap<PathBuf, PathBuf>,
@@ -222,6 +223,7 @@ impl Default for AppConfig {
     fn default() -> Self {
         Self {
             roms_folder: None,
+            ps1_bios: None,
             recent_roms: Vec::new(),
             favorites: Vec::new(),
             box_art: Default::default(),

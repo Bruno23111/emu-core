@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::{Child, Command};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
@@ -24,7 +25,6 @@ const ACCENT_GREEN: Color32 = Color32::from_rgb(0xE0, 0x31, 0x31);
 const ACCENT_HOVER: Color32 = Color32::from_rgb(0xC9, 0x2A, 0x2A);
 const ACCENT_LIGHT: Color32 = Color32::from_rgb(0xFF, 0x6B, 0x6B);
 const ACCENT_GREEN_TEXT: Color32 = Color32::WHITE;
-const BADGE_TEAL_BG: Color32 = Color32::from_rgb(0x30, 0x1A, 0x1C);
 const BADGE_TEAL_FG: Color32 = ACCENT_LIGHT;
 const TEXT_PRIMARY: Color32 = Color32::from_rgb(0xE6, 0xEB, 0xF0);
 const TEXT_MUTED: Color32 = Color32::from_rgb(0x8B, 0x94, 0x9E);
@@ -43,15 +43,15 @@ enum HubTab {
 enum ConsoleKind {
     GameBoyDmg,
     Snes,
+    Ps1,
 }
 
 impl ConsoleKind {
     fn from_path(path: &Path) -> Self {
-        let is_snes = path
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("sfc") || e.eq_ignore_ascii_case("smc"));
-        if is_snes {
+        let extension = path.extension().and_then(|ext| ext.to_str()).unwrap_or_default();
+        if extension.eq_ignore_ascii_case("cue") {
+            Self::Ps1
+        } else if extension.eq_ignore_ascii_case("sfc") || extension.eq_ignore_ascii_case("smc") {
             Self::Snes
         } else {
             Self::GameBoyDmg
@@ -62,6 +62,7 @@ impl ConsoleKind {
         match self {
             Self::GameBoyDmg => "Game Boy (DMG)",
             Self::Snes => "Super Nintendo (SNES)",
+            Self::Ps1 => "PlayStation (PS1)",
         }
     }
 
@@ -69,13 +70,19 @@ impl ConsoleKind {
         match self {
             Self::GameBoyDmg => "DMG",
             Self::Snes => "SNES",
+            Self::Ps1 => "PS1",
         }
+    }
+
+    fn media_label(self, size_kib: u64) -> String {
+        if self == Self::Ps1 { "BIN/CUE".into() } else { format!("{size_kib} KB") }
     }
 
     fn engine_label(self) -> &'static str {
         match self {
             Self::GameBoyDmg => "emu-gb v0.1.0",
             Self::Snes => "emu-snes v0.1.0",
+            Self::Ps1 => "emu-ps1 v0.1.0",
         }
     }
 }
@@ -85,6 +92,7 @@ enum PlatformFilter {
     AllGames,
     GameBoyDmg,
     Snes,
+    Ps1,
     RecentPlayed,
     Favorites,
 }
@@ -105,6 +113,7 @@ struct RomEntry {
 
 pub struct EmuApp {
     core: Box<dyn EmulatorCore>,
+    ps1_window: Option<Child>,
     active_console: ConsoleKind,
     audio: AudioOutput,
     gamepads: Option<gilrs::Gilrs>,
@@ -152,6 +161,7 @@ impl EmuApp {
         let texture_settings = (config.palette, config.filter);
         let mut app = Self {
             core: Box::new(GameBoy::new()),
+            ps1_window: None,
             active_console: ConsoleKind::GameBoyDmg,
             audio,
             gamepads: match gilrs::Gilrs::new() {
@@ -209,17 +219,19 @@ impl EmuApp {
 
     fn refresh_library(&mut self) {
         let mut paths = Vec::new();
-        if let Some(folder) = &self.config.roms_folder {
-            if let Ok(entries) = fs::read_dir(folder) {
-                for entry in entries.flatten() {
-                    let path = entry.path();
-                    if path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
-                        e.eq_ignore_ascii_case("gb")
-                            || e.eq_ignore_ascii_case("sfc")
-                            || e.eq_ignore_ascii_case("smc")
-                    }) {
-                        paths.push(path);
-                    }
+        let mut directories: Vec<_> = self.config.roms_folder.iter().cloned().collect();
+        while let Some(directory) = directories.pop() {
+            let Ok(entries) = fs::read_dir(directory) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                    directories.push(path);
+                } else if path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+                    ["gb", "sfc", "smc", "cue"].iter().any(|ext| e.eq_ignore_ascii_case(ext))
+                }) && path.is_file() {
+                    paths.push(path);
                 }
             }
         }
@@ -263,6 +275,7 @@ impl EmuApp {
                     PlatformFilter::AllGames => true,
                     PlatformFilter::GameBoyDmg => entry.console == ConsoleKind::GameBoyDmg,
                     PlatformFilter::Snes => entry.console == ConsoleKind::Snes,
+                    PlatformFilter::Ps1 => entry.console == ConsoleKind::Ps1,
                     PlatformFilter::RecentPlayed => {
                         self.config.recent_roms.iter().any(|p| p == &entry.path)
                     }
@@ -292,6 +305,10 @@ impl EmuApp {
         let mut next_core: Box<dyn EmulatorCore> = match console {
             ConsoleKind::GameBoyDmg => Box::new(GameBoy::new()),
             ConsoleKind::Snes => Box::new(Snes::new()),
+            ConsoleKind::Ps1 => {
+                self.launch_ps1(path);
+                return;
+            }
         };
 
         match fs::read(path) {
@@ -327,11 +344,86 @@ impl EmuApp {
         }
     }
 
+    fn ps1_bios_path(&self, disc: Option<&Path>) -> Option<PathBuf> {
+        let is_bios = |path: &Path| {
+            fs::metadata(path).is_ok_and(|info| info.is_file() && info.len() == 512 * 1024)
+        };
+        if let Some(path) = self.config.ps1_bios.as_ref().filter(|path| is_bios(path)) {
+            return Some(path.clone());
+        }
+
+        let location = "BIOS/openbios.bin";
+        let library = self.config.roms_folder.iter().flat_map(|root| {
+            [root.join("PS1").join(location), root.join(location)]
+        });
+        let disc_folder = disc.into_iter().flat_map(Path::ancestors)
+            .find(|folder| folder.file_name().is_some_and(|name| name.eq_ignore_ascii_case("PS1")))
+            .map(|folder| folder.join(location));
+        library.chain(disc_folder).find(|path| is_bios(path))
+    }
+
+    fn choose_ps1_bios(&mut self) -> bool {
+        let Some(path) = rfd::FileDialog::new()
+            .set_title("Escolher BIOS do PlayStation")
+            .add_filter("BIOS do PS1", &["bin", "rom"])
+            .pick_file()
+        else {
+            return false;
+        };
+        match fs::metadata(&path) {
+            Ok(metadata) if metadata.is_file() && metadata.len() == 512 * 1024 => {
+                self.config.ps1_bios = Some(path);
+                self.config.save();
+                self.error_message = None;
+                true
+            }
+            _ => {
+                self.error_message = Some("Escolha um arquivo de BIOS de PS1 de 512 KiB.".into());
+                false
+            }
+        }
+    }
+
+    fn launch_ps1(&mut self, path: &Path) {
+        self.error_message = None;
+        let bios = match self.ps1_bios_path(Some(path)) {
+            Some(bios) => bios,
+            None if self.choose_ps1_bios() => {
+                let Some(bios) = self.ps1_bios_path(Some(path)) else { return };
+                bios
+            }
+            None => {
+                if self.error_message.is_none() {
+                    self.error_message = Some("Para iniciar o PS1, coloque openbios.bin em PS1/BIOS na biblioteca ou escolha a BIOS em Configurações.".into());
+                }
+                return;
+            }
+        };
+        if let Err(error) = emu_ps1::disc::Disc::open(path) {
+            self.error_message = Some(format!("Não foi possível abrir o disco do PS1: {error}"));
+            return;
+        }
+        let child = std::env::current_exe().and_then(|exe| {
+            Command::new(exe).arg("--ps1").arg(&bios).arg(path).spawn()
+        });
+        match child {
+            Ok(child) => {
+                self.ps1_window = Some(child);
+                self.selected_rom = Some(path.to_path_buf());
+                self.audio.clear();
+                self.config.add_recent_rom(path);
+                self.refresh_library();
+            }
+            Err(error) => self.error_message = Some(format!("Não foi possível abrir o PS1: {error}")),
+        }
+    }
+
     fn open_rom_dialog(&mut self) {
         let mut dialog = rfd::FileDialog::new()
-            .add_filter("Console ROMs", &["gb", "sfc", "smc"])
+            .add_filter("Jogos", &["gb", "sfc", "smc", "cue"])
             .add_filter("Game Boy", &["gb"])
-            .add_filter("Super Nintendo", &["sfc", "smc"]);
+            .add_filter("Super Nintendo", &["sfc", "smc"])
+            .add_filter("PlayStation", &["cue"]);
         if let Some(folder) = &self.config.roms_folder {
             dialog = dialog.set_directory(folder);
         }
@@ -364,6 +456,7 @@ impl EmuApp {
         let frame_duration = match self.active_console {
             ConsoleKind::GameBoyDmg => DMG_FRAME_DURATION_SECS,
             ConsoleKind::Snes => NTSC_FRAME_DURATION_SECS,
+            ConsoleKind::Ps1 => unreachable!("PS1 uses its own frame scheduler"),
         };
         const MAX_STEPS: u32 = 4;
         self.frame_accumulator = (self.frame_accumulator + dt * speed)
@@ -449,7 +542,7 @@ impl EmuApp {
         let y = axis(Axis::LeftStickY);
         let (a, b) = match self.active_console {
             ConsoleKind::GameBoyDmg => (Button::South, Button::West),
-            ConsoleKind::Snes => (Button::East, Button::South),
+            ConsoleKind::Snes | ConsoleKind::Ps1 => (Button::East, Button::South),
         };
 
         ctx.input(|i| {
@@ -935,26 +1028,13 @@ impl EmuApp {
                     self.active_tab = HubTab::Library;
                 }
 
-                for (name, badge) in [
-                    ("Nintendo 64", "Future"),
-                    ("Nintendo 3DS", "Future"),
-                ] {
-                    ui.add_space(4.0);
-                    ui.horizontal(|ui| {
-                        ui.add_space(6.0);
-                        ui.label(RichText::new(name).size(12.0).color(TEXT_MUTED));
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            egui::Frame::none()
-                                .fill(BADGE_TEAL_BG)
-                                .rounding(Rounding::same(4.0))
-                                .inner_margin(Margin::symmetric(6.0, 2.0))
-                                .show(ui, |ui| {
-                                    ui.label(
-                                        RichText::new(badge).size(10.0).color(BADGE_TEAL_FG),
-                                    );
-                                });
-                        });
-                    });
+                let ps1_count = self.library_roms.iter().filter(|rom| rom.console == ConsoleKind::Ps1).count();
+                if self.platform_button(
+                    ui, "pf_ps1", "[PS]", "PlayStation (PS1)", Some(&ps1_count.to_string()),
+                    None, self.platform_filter == PlatformFilter::Ps1,
+                ) {
+                    self.platform_filter = PlatformFilter::Ps1;
+                    self.active_tab = HubTab::Library;
                 }
 
                 ui.add_space(12.0);
@@ -1141,7 +1221,7 @@ impl EmuApp {
                             .cover_textures
                             .get(&selected_path)
                             .and_then(|o| o.as_ref());
-                        draw_mini_cart_thumb(ui, &selected_name, thumb_tex);
+                        draw_mini_cart_thumb(ui, selected_console, thumb_tex);
                         ui.add_space(10.0);
                     ui.vertical(|ui| {
                         ui.set_max_width((ui.available_width() - 360.0).max(160.0));
@@ -1155,7 +1235,7 @@ impl EmuApp {
                             .truncate(),
                         );
                         ui.label(
-                            RichText::new(format!("{}  |  {} KB", selected_console.label(), size_kb))
+                            RichText::new(format!("{}  |  {}", selected_console.label(), selected_console.media_label(size_kb)))
                                 .size(11.5)
                                 .color(TEXT_MUTED),
                         );
@@ -1238,81 +1318,38 @@ impl EmuApp {
     fn draw_library_tab(&mut self, ui: &mut egui::Ui) {
         let roms = self.filtered_roms();
         let header_title = match self.platform_filter {
-            PlatformFilter::AllGames => "All Games Library",
-            PlatformFilter::GameBoyDmg => "Game Boy (DMG) Library",
-            PlatformFilter::Snes => "Super Nintendo (SNES) Library",
-            PlatformFilter::RecentPlayed => "Recently Played",
-            PlatformFilter::Favorites => "Favorite Games",
+            PlatformFilter::AllGames => "Biblioteca",
+            PlatformFilter::GameBoyDmg => "Game Boy",
+            PlatformFilter::Snes => "Super Nintendo",
+            PlatformFilter::Ps1 => "PlayStation",
+            PlatformFilter::RecentPlayed => "Jogos recentes",
+            PlatformFilter::Favorites => "Favoritos",
         };
 
-        ui.horizontal(|ui| {
-            ui.label(
-                RichText::new(header_title)
-                    .strong()
-                    .size(18.0)
-                    .color(TEXT_PRIMARY),
-            );
-            ui.add_space(8.0);
-            ui.label(
-                RichText::new(format!("{} Titles Installed", roms.len()))
-                    .size(12.5)
-                    .color(TEXT_MUTED),
-            );
+        ui.label(RichText::new(header_title).strong().size(27.0).color(TEXT_PRIMARY));
+        let count = roms.len();
+        let count_label = if count == 1 { "1 jogo".to_owned() } else { format!("{count} jogos") };
+        ui.label(RichText::new(count_label).size(13.0).color(TEXT_MUTED));
+        ui.add_space(12.0);
 
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let list_fill = if !self.grid_view { ACCENT_GREEN } else { BG_CARD };
-                let list_fg = if !self.grid_view {
-                    ACCENT_GREEN_TEXT
-                } else {
-                    TEXT_PRIMARY
-                };
-                if ui
-                    .add_sized(
-                        [44.0, 26.0],
-                        egui::Button::new(RichText::new("List").size(11.5).color(list_fg))
-                            .fill(list_fill),
-                    )
-                    .clicked()
-                {
-                    self.grid_view = false;
-                }
-
-                let grid_fill = if self.grid_view { ACCENT_GREEN } else { BG_CARD };
-                let grid_fg = if self.grid_view {
-                    ACCENT_GREEN_TEXT
-                } else {
-                    TEXT_PRIMARY
-                };
-                if ui
-                    .add_sized(
-                        [44.0, 26.0],
-                        egui::Button::new(RichText::new("Grid").size(11.5).color(grid_fg))
-                            .fill(grid_fill),
-                    )
-                    .clicked()
-                {
-                    self.grid_view = true;
-                }
-
-                ui.add_space(6.0);
-                egui::ComboBox::from_id_salt("sort_combo")
-                    .selected_text(match self.sort_mode {
-                        SortMode::NameAsc => "Name (A-Z)",
-                        SortMode::RecentFirst => "Most Recent",
-                    })
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut self.sort_mode, SortMode::NameAsc, "Name (A-Z)");
-                        ui.selectable_value(
-                            &mut self.sort_mode,
-                            SortMode::RecentFirst,
-                            "Most Recent",
-                        );
-                    });
-                ui.label(RichText::new("Sort by").size(12.0).color(TEXT_MUTED));
-            });
+        ui.horizontal_wrapped(|ui| {
+            ui.selectable_value(&mut self.grid_view, true, "Grade");
+            ui.selectable_value(&mut self.grid_view, false, "Lista");
+            ui.separator();
+            ui.label(RichText::new("Ordenar por").color(TEXT_MUTED));
+            egui::ComboBox::from_id_salt("sort_combo")
+                .selected_text(match self.sort_mode {
+                    SortMode::NameAsc => "Nome",
+                    SortMode::RecentFirst => "Mais recentes",
+                })
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut self.sort_mode, SortMode::NameAsc, "Nome");
+                    ui.selectable_value(&mut self.sort_mode, SortMode::RecentFirst, "Mais recentes");
+                });
         });
-
-        ui.add_space(14.0);
+        ui.add_space(10.0);
+        ui.separator();
+        ui.add_space(12.0);
 
         if roms.is_empty() {
             let empty_library = self.library_roms.is_empty();
@@ -1326,7 +1363,7 @@ impl EmuApp {
                     ui.heading(if empty_library { "Sua biblioteca está vazia" } else { "Nenhum jogo neste filtro" });
                     ui.add_space(6.0);
                     if empty_library {
-                        ui.label(RichText::new("Escolha uma pasta com jogos de Game Boy (.gb) ou SNES (.sfc, .smc), ou abra uma ROM diretamente.").color(TEXT_MUTED));
+                        ui.label(RichText::new("Escolha a pasta da sua biblioteca. Os jogos de Game Boy, SNES e PlayStation podem ficar em subpastas por console.").color(TEXT_MUTED));
                         ui.add_space(12.0);
                         ui.horizontal(|ui| {
                             if ui.button("Escolher pasta").clicked() {
@@ -1390,10 +1427,7 @@ impl EmuApp {
                                             to_toggle_fav = Some(entry.path.clone());
                                         }
                                         ui.label(
-                                            RichText::new(format!(
-                                                "{} KB",
-                                                entry.size_bytes / 1024
-                                            ))
+                                            RichText::new(entry.console.media_label((entry.size_bytes / 1024) as u64))
                                             .color(TEXT_MUTED),
                                         );
                                     },
@@ -1403,11 +1437,11 @@ impl EmuApp {
                     ui.add_space(6.0);
                 }
             } else {
-                let cols = ((ui.available_width() / 225.0).floor() as usize).clamp(2, 4);
                 let spacing = 14.0_f32;
-                let card_w = ((ui.available_width() - (cols as f32 - 1.0) * spacing) / cols as f32)
-                    .max(180.0);
-                let inner_w = (card_w - 24.0).max(120.0);
+                let available = ui.available_width();
+                let cols = (((available + spacing) / (205.0 + spacing)).floor() as usize).clamp(1, 5);
+                let card_w = (available - (cols as f32 - 1.0) * spacing) / cols as f32;
+                let inner_w = (card_w - 28.0).max(0.0);
 
                 for row in roms.chunks(cols) {
                     ui.horizontal_top(|ui| {
@@ -1438,41 +1472,10 @@ impl EmuApp {
                                             ui,
                                             art_rect,
                                             &entry.title,
+                                            entry.console,
                                             selected,
                                             cover_tex,
                                         );
-
-                                        if selected || art_resp.hovered() {
-                                            let play_rect = egui::Rect::from_center_size(
-                                                art_rect.center(),
-                                                Vec2::new(82.0, 30.0),
-                                            );
-                                            let play_resp = ui.interact(
-                                                play_rect,
-                                                ui.id().with(&entry.path),
-                                                Sense::click(),
-                                            );
-                                            ui.painter().rect_filled(
-                                                play_rect,
-                                                Rounding::same(6.0),
-                                                Color32::from_rgba_unmultiplied(15, 18, 22, 220),
-                                            );
-                                            ui.painter().rect_stroke(
-                                                play_rect,
-                                                Rounding::same(6.0),
-                                                Stroke::new(1.0_f32, ACCENT_GREEN),
-                                            );
-                                            ui.painter().text(
-                                                play_rect.center(),
-                                                Align2::CENTER_CENTER,
-                                                "PLAY",
-                                                FontId::proportional(12.5),
-                                                TEXT_PRIMARY,
-                                            );
-                                            if play_resp.clicked() {
-                                                to_launch = Some(entry.path.clone());
-                                            }
-                                        }
 
                                         if art_resp.clicked() {
                                             self.selected_rom = Some(entry.path.clone());
@@ -1490,7 +1493,7 @@ impl EmuApp {
                                                     .color(TEXT_PRIMARY),
                                             )
                                             .truncate(),
-                                        );
+                                        ).on_hover_text(&entry.title);
                                         ui.add_space(4.0);
                                         ui.horizontal(|ui| {
                                             egui::Frame::none()
@@ -1500,9 +1503,9 @@ impl EmuApp {
                                                 .show(ui, |ui| {
                                                     ui.label(
                                                         RichText::new(format!(
-                                                            "{} | {} KB",
+                                                            "{} | {}",
                                                             entry.console.short_tag(),
-                                                            entry.size_bytes / 1024
+                                                            entry.console.media_label((entry.size_bytes / 1024) as u64)
                                                         ))
                                                         .size(10.5)
                                                         .color(TEXT_MUTED),
@@ -1513,7 +1516,8 @@ impl EmuApp {
                                                 |ui| {
                                                     let fav = self.config.is_favorite(&entry.path);
                                                     if ui
-                                                        .small_button(if fav { "[*]" } else { "[ ]" })
+                                                        .small_button(if fav { "Favorito" } else { "Favoritar" })
+                                                        .on_hover_text(if fav { "Remover dos favoritos" } else { "Adicionar aos favoritos" })
                                                         .clicked()
                                                     {
                                                         to_toggle_fav = Some(entry.path.clone());
@@ -1521,6 +1525,13 @@ impl EmuApp {
                                                 },
                                             );
                                         });
+                                        ui.add_space(6.0);
+                                        if ui.add_sized(
+                                            [inner_w, 28.0],
+                                            egui::Button::new("Jogar").fill(if selected { ACCENT_GREEN } else { BG_PANEL }),
+                                        ).on_hover_text("Iniciar jogo").clicked() {
+                                            to_launch = Some(entry.path.clone());
+                                        }
                                     });
                                 })
                                 .response;
@@ -1578,6 +1589,7 @@ impl EmuApp {
 
         ui.add_space(12.0);
         for (name, desc) in [
+            ("PlayStation", "Experimental · BIN/CUE · controle digital"),
             ("Nintendo 64", "Planned — MIPS VR4300 + RDP"),
             ("Nintendo 3DS", "Planned — ARM11 + PICA200"),
         ] {
@@ -1675,6 +1687,17 @@ impl EmuApp {
 
     fn draw_settings_tab(&mut self, ui: &mut egui::Ui) {
         ui.label(RichText::new("Emulator Settings").strong().size(18.0));
+        ui.horizontal_wrapped(|ui| {
+            if ui.button("Escolher BIOS do PS1…").clicked() {
+                self.choose_ps1_bios();
+            }
+            if let Some(bios) = self.ps1_bios_path(self.selected_rom.as_deref()) {
+                ui.label(bios.file_name().unwrap_or(bios.as_os_str()).to_string_lossy())
+                    .on_hover_text(bios.display().to_string());
+            } else {
+                ui.label("A BIOS do PS1 também pode ficar em PS1/BIOS/openbios.bin na biblioteca.");
+            }
+        });
         ui.add_space(12.0);
         egui::Frame::none()
             .fill(BG_CARD)
@@ -1872,7 +1895,34 @@ impl EmuApp {
 
 impl eframe::App for EmuApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        let returning_from_ps1 = self.ps1_window.is_some();
+        if let Some(child) = &mut self.ps1_window {
+            match child.try_wait() {
+                Ok(None) => {
+                    self.set_fullscreen(ctx, false);
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        ui.heading("PlayStation em outra janela");
+                        ui.label("Feche a janela do jogo ou pressione Esc nela para voltar.");
+                    });
+                    ctx.request_repaint_after(Duration::from_millis(150));
+                    return;
+                }
+                Ok(Some(status)) => {
+                    if !status.success() {
+                        self.error_message = Some(format!("A janela do PlayStation foi encerrada ({status}). Consulte o terminal para mais detalhes."));
+                    }
+                }
+                Err(error) => {
+                    self.error_message = Some(format!("Não foi possível acompanhar a janela do PlayStation: {error}"));
+                }
+            }
+            self.ps1_window = None;
+            self.set_fullscreen(ctx, self.big_picture.enabled);
+        }
         self.poll_gamepads(ctx);
+        if returning_from_ps1 {
+            self.gamepad_presses.clear();
+        }
         self.handle_key_capture(ctx);
         self.handle_shortcuts(ctx);
         let frame_ready = self.step_emulation(ctx);
@@ -1882,6 +1932,7 @@ impl eframe::App for EmuApp {
             self.handle_big_picture_shortcuts(ctx);
             if self.big_picture.enabled {
                 self.draw_big_picture(ctx);
+                if self.ps1_window.is_some() { ctx.request_repaint(); }
                 return;
             }
         }
@@ -1891,6 +1942,17 @@ impl eframe::App for EmuApp {
         self.draw_left_sidebar(ctx);
         self.draw_center_content(ctx);
         self.draw_state_feedback(ctx);
+        if self.ps1_window.is_some() { ctx.request_repaint(); }
+    }
+}
+
+impl Drop for EmuApp {
+    fn drop(&mut self) {
+        if let Some(child) = &mut self.ps1_window {
+            if matches!(child.try_wait(), Ok(None)) && child.kill().is_ok() {
+                let _ = child.wait();
+            }
+        }
     }
 }
 
@@ -1908,6 +1970,7 @@ fn draw_cartridge_art(
     ui: &mut egui::Ui,
     rect: egui::Rect,
     title: &str,
+    console: ConsoleKind,
     selected: bool,
     cover: Option<&egui::TextureHandle>,
 ) {
@@ -1922,13 +1985,12 @@ fn draw_cartridge_art(
 
     p.rect_filled(rect, Rounding::same(6.0), accent);
 
-    // Classic left "GAME BOY" vertical strip
     let strip = egui::Rect::from_min_max(rect.min, egui::pos2(rect.min.x + 24.0, rect.max.y));
     p.rect_filled(strip, Rounding::same(4.0), Color32::from_rgb(0xD8, 0xDC, 0xE2));
     p.text(
         strip.center(),
         Align2::CENTER_CENTER,
-        "DMG",
+        console.short_tag(),
         FontId::proportional(9.5),
         Color32::from_rgb(0x1D, 0x2D, 0x5A),
     );
@@ -1966,7 +2028,7 @@ fn draw_cartridge_art(
     }
 }
 
-fn draw_mini_cart_thumb(ui: &mut egui::Ui, _title: &str, cover: Option<&egui::TextureHandle>) {
+fn draw_mini_cart_thumb(ui: &mut egui::Ui, console: ConsoleKind, cover: Option<&egui::TextureHandle>) {
     let (rect, _) = ui.allocate_exact_size(Vec2::new(42.0, 42.0), Sense::hover());
     let p = ui.painter();
     p.rect_filled(rect, Rounding::same(5.0), BG_CARD);
@@ -1982,7 +2044,7 @@ fn draw_mini_cart_thumb(ui: &mut egui::Ui, _title: &str, cover: Option<&egui::Te
         p.text(
             rect.center(),
             Align2::CENTER_CENTER,
-            "GB",
+            console.short_tag(),
             FontId::proportional(11.0),
             ACCENT_GREEN,
         );
@@ -2058,12 +2120,14 @@ fn load_or_capture_cover(ctx: &egui::Context, rom_path: &Path) -> Option<egui::T
         }
     }
 
-    // 2. Otherwise boot ROM headlessly for 150 frames to capture its real title screen
-    let rom_bytes = fs::read(rom_path).ok()?;
-    let mut core: Box<dyn EmulatorCore> = match ConsoleKind::from_path(rom_path) {
+    // Capture a title screen only for cartridge cores.
+    let console = ConsoleKind::from_path(rom_path);
+    let mut core: Box<dyn EmulatorCore> = match console {
         ConsoleKind::GameBoyDmg => Box::new(GameBoy::new()),
         ConsoleKind::Snes => Box::new(Snes::new()),
+        ConsoleKind::Ps1 => return None,
     };
+    let rom_bytes = fs::read(rom_path).ok()?;
     core.load_rom(&rom_bytes).ok()?;
     for _ in 0..150 {
         core.step_frame();

@@ -31,6 +31,35 @@ Ou abrindo diretamente uma ROM:
 cargo run -p emu-frontend -- "caminho\para\jogo.gb"
 ```
 
+### Biblioteca por console
+
+No frontend, clique em **Pasta** e selecione a pasta principal da biblioteca.
+O aplicativo busca jogos de Game Boy, SNES e arquivos CUE de PlayStation nas subpastas.
+
+```text
+Emulacao/
+├── Game Boy/
+│   └── jogo.gb
+├── SNES/
+│   └── jogo.sfc
+└── PS1/
+    ├── BIOS/
+    │   └── openbios.bin
+    └── Nome do jogo/
+        ├── jogo.cue
+        └── jogo.bin
+```
+
+Para imagens de PS1 em BIN/CUE, mantenha o CUE junto dos arquivos BIN
+que ele referencia. Escolha **PlayStation** na biblioteca ou o ícone de disco no
+Big Picture e selecione o jogo. O frontend detecta automaticamente a OpenBIOS
+de 512 KiB em `PS1/BIOS/openbios.bin`. Você também pode escolher outra BIOS em
+**Configurações**. O caminho escolhido fica salvo e tem prioridade.
+
+O núcleo de PS1 é experimental. Use uma imagem BIN/CUE de faixa única e execute
+o frontend com `cargo run --release -p emu-frontend` para jogar. Cada jogo de PS1
+abre em uma janela dedicada. Pressione **Esc** para fechá-la e voltar à biblioteca.
+
 ### Modo Headless (Testes / Serial)
 ```powershell
 cargo run -p emu-frontend -- "caminho\para\teste.gb" 120 --dump-ppm frame.ppm

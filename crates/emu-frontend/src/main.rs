@@ -4,6 +4,7 @@ mod app;
 mod audio;
 mod config;
 mod game_state;
+mod ps1_preview;
 
 use std::env;
 use std::fs;
@@ -22,6 +23,19 @@ use crate::app::EmuApp;
 const DEFAULT_HEADLESS_FRAMES: u64 = 60;
 
 fn main() {
+    let mut paths = env::args_os().skip(1);
+    if paths.next().as_deref() == Some(std::ffi::OsStr::new("--ps1")) {
+        let (Some(bios), Some(disc), None) = (paths.next(), paths.next(), paths.next()) else {
+            eprintln!("Uso: emu-frontend --ps1 <bios.bin> <disco.cue>");
+            process::exit(2);
+        };
+        if let Err(error) = ps1_preview::run(&PathBuf::from(bios), &PathBuf::from(disc)) {
+            eprintln!("Não foi possível abrir o PS1: {error}");
+            process::exit(1);
+        }
+        return;
+    }
+
     let args: Vec<String> = env::args().collect();
     let mut rom_path: Option<PathBuf> = None;
     let mut headless_frames: Option<u64> = None;

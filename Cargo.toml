@@ -4,11 +4,16 @@ members = [
     "crates/emu-core",
     "crates/emu-gb",
     "crates/emu-snes",
+    "crates/emu-ps1",
     "crates/emu-frontend",
 ]
 
 [profile.dev.package.emu-snes]
 opt-level = 2
+
+# Keep the PS1 interpreter fast when starting the frontend with cargo run.
+[profile.dev.package.emu-ps1]
+opt-level = 3
 
 [profile.dev.package.snes-apu]
 opt-level = 2

@@ -11,22 +11,52 @@ const START_BUFFER_FRAMES: usize = 1323; // 30 ms at 44.1 kHz
 /// Real-time stereo audio output stream backed by `cpal`.
 pub struct AudioOutput {
     _stream: Option<cpal::Stream>,
-    queue: Arc<Mutex<VecDeque<(f32, f32)>>>,
+    sink: AudioSink,
     volume_bits: Arc<AtomicU32>,
+}
+
+#[derive(Clone)]
+pub(crate) struct AudioSink {
+    queue: Arc<Mutex<VecDeque<(f32, f32)>>>,
+    enabled: bool,
+}
+
+impl AudioSink {
+    pub(crate) fn push_samples(&self, interleaved_stereo: &[f32]) {
+        if !self.enabled || interleaved_stereo.is_empty() {
+            return;
+        }
+        if let Ok(mut queue) = self.queue.lock() {
+            for pair in interleaved_stereo.chunks_exact(2) {
+                if queue.len() >= MAX_BUFFER_FRAMES {
+                    queue.pop_front();
+                }
+                queue.push_back((pair[0], pair[1]));
+            }
+        }
+    }
 }
 
 impl AudioOutput {
     pub fn new(initial_volume: f32) -> Self {
+        Self::with_start_buffer(initial_volume, START_BUFFER_FRAMES)
+    }
+
+    pub(crate) fn ps1(initial_volume: f32) -> Self {
+        Self::with_start_buffer(initial_volume, 2646) // 60 ms at 44.1 kHz.
+    }
+
+    fn with_start_buffer(initial_volume: f32, start_buffer_frames: usize) -> Self {
         let queue = Arc::new(Mutex::new(VecDeque::with_capacity(MAX_BUFFER_FRAMES)));
         let volume_bits = Arc::new(AtomicU32::new(initial_volume.clamp(0.0, 1.0).to_bits()));
 
-        let stream = Self::init_stream(Arc::clone(&queue), Arc::clone(&volume_bits))
+        let stream = Self::init_stream(Arc::clone(&queue), Arc::clone(&volume_bits), start_buffer_frames)
             .map_err(|err| eprintln!("Aviso de áudio (seguindo sem som): {}", err))
             .ok();
 
         Self {
+            sink: AudioSink { queue, enabled: stream.is_some() },
             _stream: stream,
-            queue,
             volume_bits,
         }
     }
@@ -36,22 +66,16 @@ impl AudioOutput {
             .store(volume.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
     }
 
+    pub(crate) fn sink(&self) -> AudioSink {
+        self.sink.clone()
+    }
+
     pub fn push_samples(&self, interleaved_stereo: &[f32]) {
-        if self._stream.is_none() || interleaved_stereo.is_empty() {
-            return;
-        }
-        if let Ok(mut q) = self.queue.lock() {
-            for pair in interleaved_stereo.chunks_exact(2) {
-                if q.len() >= MAX_BUFFER_FRAMES {
-                    q.pop_front();
-                }
-                q.push_back((pair[0], pair[1]));
-            }
-        }
+        self.sink.push_samples(interleaved_stereo);
     }
 
     pub fn clear(&self) {
-        if let Ok(mut q) = self.queue.lock() {
+        if let Ok(mut q) = self.sink.queue.lock() {
             q.clear();
         }
     }
@@ -59,6 +83,7 @@ impl AudioOutput {
     fn init_stream(
         queue: Arc<Mutex<VecDeque<(f32, f32)>>>,
         volume_bits: Arc<AtomicU32>,
+        start_buffer_frames: usize,
     ) -> Result<cpal::Stream, String> {
         let host = cpal::default_host();
         let device = host
@@ -90,7 +115,7 @@ impl AudioOutput {
                     };
 
                     for frame in data.chunks_mut(channels) {
-                        if !playing && q.len() >= START_BUFFER_FRAMES {
+                        if !playing && q.len() >= start_buffer_frames {
                             playing = true;
                         }
                         if !playing || q.len() < 2 {

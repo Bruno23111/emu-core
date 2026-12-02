@@ -1,10 +1,11 @@
 use super::*;
 use egui::{pos2, vec2, Key, Rect};
 
-const DOCK: [&str; 10] = [
+const DOCK: [&str; 11] = [
     "Todos os jogos",
     "Game Boy (DMG)",
     "Super Nintendo (SNES)",
+    "PlayStation (PS1)",
     "Recentes",
     "Favoritos",
     "Cores",
@@ -43,7 +44,7 @@ fn draw_dock_icon(painter: &egui::Painter, center: egui::Pos2, scale: f32, slot:
             dot(5.0, 7.0, 1.8, background);
             dot(8.0, 4.0, 1.8, background);
         }
-        2 | 6 => {
+        2 | 7 => {
             let height = if slot == 2 { 23.0 } else { 29.0 };
             fill(rect(-21.0, -height / 2.0, 42.0, height), 11.0, fg);
             cross(-11.0, 0.0, 5.0);
@@ -52,11 +53,16 @@ fn draw_dock_icon(painter: &egui::Painter, center: egui::Pos2, scale: f32, slot:
             }
         }
         3 => {
+            ring(16.0);
+            ring(5.0);
+            line(point(9.0, -9.0), point(12.0, -12.0), fg);
+        }
+        4 => {
             ring(15.0);
             line(center, point(0.0, -9.0), fg);
             line(center, point(7.0, 4.0), fg);
         }
-        4 => {
+        5 => {
             let points = (0..10).map(|i| {
                 let angle = (i as f32 - 2.5) * std::f32::consts::TAU / 10.0;
                 let radius = if i % 2 == 0 { 17.0 } else { 8.0 };
@@ -68,7 +74,7 @@ fn draw_dock_icon(painter: &egui::Painter, center: egui::Pos2, scale: f32, slot:
             for i in 0..10 { mesh.add_triangle(0, i + 1, (i + 1) % 10 + 1); }
             painter.add(egui::Shape::mesh(mesh));
         }
-        5 => {
+        6 => {
             for offset in [-10.0, -3.0, 3.0, 10.0] {
                 line(point(offset, -17.0), point(offset, 17.0), fg);
                 line(point(-17.0, offset), point(17.0, offset), fg);
@@ -76,7 +82,7 @@ fn draw_dock_icon(painter: &egui::Painter, center: egui::Pos2, scale: f32, slot:
             fill(rect(-13.0, -13.0, 26.0, 26.0), 3.0, fg);
             fill(rect(-8.0, -8.0, 16.0, 16.0), 2.0, background);
         }
-        7 => {
+        8 => {
             dot(0.0, 0.0, 12.0, fg);
             for i in 0..8 {
                 let angle = i as f32 * std::f32::consts::TAU / 8.0;
@@ -85,7 +91,7 @@ fn draw_dock_icon(painter: &egui::Painter, center: egui::Pos2, scale: f32, slot:
             }
             dot(0.0, 0.0, 6.0, background);
         }
-        8 => {
+        9 => {
             ring(16.0);
             line(point(-8.0, 0.0), point(8.0, 0.0), fg);
             line(point(0.0, -8.0), point(0.0, 8.0), fg);
@@ -151,12 +157,13 @@ impl EmuApp {
             rom.title.to_lowercase().contains(&query) && match self.big_picture.filter {
                 1 => rom.console == ConsoleKind::GameBoyDmg,
                 2 => rom.console == ConsoleKind::Snes,
-                3 => self.config.recent_roms.contains(&rom.path),
-                4 => self.config.is_favorite(&rom.path),
+                3 => rom.console == ConsoleKind::Ps1,
+                4 => self.config.recent_roms.contains(&rom.path),
+                5 => self.config.is_favorite(&rom.path),
                 _ => true,
             }
         }).cloned().collect();
-        if self.big_picture.filter == 3 {
+        if self.big_picture.filter == 4 {
             games.sort_by_key(|rom| self.config.recent_roms.iter().position(|p| p == &rom.path));
         }
         let mut index = games.iter().position(|rom| Some(&rom.path) == self.selected_rom.as_ref())
@@ -331,7 +338,7 @@ impl EmuApp {
             }
             painter.rect(rect(190.0, 560.0, 964.0, 106.0), 53.0 * scale, Color32::from_rgb(37, 44, 50), Stroke::new(2.0 * scale, Color32::from_rgb(62, 69, 75)));
             for (slot, name) in DOCK.into_iter().enumerate() {
-                let center = point(244.0 + 95.0 * slot as f32, 613.0);
+                let center = point(244.0 + 85.6 * slot as f32, 613.0);
                 let response = ui.interact(Rect::from_center_size(center, vec2(74.0, 74.0) * scale), ui.id().with(("big_dock", slot)), Sense::click());
                 let active = slot == self.big_picture.filter;
                 let focused = self.big_picture.dock_cursor == Some(slot);
@@ -349,14 +356,14 @@ impl EmuApp {
                 }
                 if response.clicked() || (activate_dock && focused) {
                     match slot {
-                        0..=4 => {
+                        0..=5 => {
                             self.big_picture.filter = slot;
                             self.big_picture.dock_cursor = None;
                         }
-                        5 => self.big_picture.panel = Some(Panel::Cores),
-                        6 => self.big_picture.panel = Some(Panel::Controls),
-                        7 => self.big_picture.panel = Some(Panel::Settings),
-                        8 => {
+                        6 => self.big_picture.panel = Some(Panel::Cores),
+                        7 => self.big_picture.panel = Some(Panel::Controls),
+                        8 => self.big_picture.panel = Some(Panel::Settings),
+                        9 => {
                             self.choose_folder_dialog();
                             self.big_picture.artwork.clear();
                         }
@@ -458,7 +465,7 @@ impl EmuApp {
             if !open { self.big_picture.panel = None; }
         }
         if let Some(path) = launch { self.launch_rom(&path); }
-        if self.in_game { self.big_picture.panel = None; }
+        if self.in_game || self.ps1_window.is_some() { self.big_picture.panel = None; }
     }
 }
 
@@ -484,6 +491,7 @@ fn draw_box_art(
     let (accent, background) = match rom.console {
         ConsoleKind::GameBoyDmg => (Color32::from_rgb(167, 185, 108), Color32::from_rgb(34, 47, 36)),
         ConsoleKind::Snes => (ACCENT_LIGHT, Color32::from_rgb(52, 34, 51)),
+        ConsoleKind::Ps1 => (Color32::from_rgb(128, 193, 245), Color32::from_rgb(30, 42, 59)),
     };
     if let Some(texture) = artwork {
         let size = texture.size_vec2();
