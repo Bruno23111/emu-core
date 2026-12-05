@@ -1,4 +1,4 @@
-use crate::{CdRom, Error, Gpu, Spu, RAM_SIZE};
+use crate::{CdRom, Error, Gpu, Mdec, Spu, RAM_SIZE};
 use std::collections::HashSet;
 
 const BUSY: u32 = 1 << 24;
@@ -60,14 +60,12 @@ impl Dma {
         gpu: &mut Gpu,
         cdrom: &mut CdRom,
         spu: &mut Spu,
+        mdec: &mut Mdec,
     ) -> Result<bool, Error> {
         let pending = self.irq();
         match offset {
             0x70 => self.priority = value,
-            0x74 => {
-                let flags = (self.interrupt & 0x7f00_0000) & !value;
-                self.interrupt = flags | (value & 0x00ff_803f);
-            }
+            0x74 => { self.write_interrupt(value, u32::MAX); }
             0..=0x68 => {
                 let idx = (offset >> 4) as usize;
                 let channel = &mut self.channels[idx];
@@ -85,8 +83,9 @@ impl Dma {
             _ => return Err(Error::UnmappedAddress(0x1f80_1080 + offset)),
         }
 
+        self.run_mdec(ram, mdec)?;
         // This implementation completes supported transfers synchronously.
-        for idx in 0..self.channels.len() {
+        for idx in 2..self.channels.len() {
             let channel = self.channels[idx];
             let sync = (channel.control >> 9) & 3;
             let enabled = self.priority & (8 << (idx * 4)) != 0;
@@ -97,7 +96,7 @@ impl Dma {
             }
             let next_base = match (idx, sync, channel.control & 1) {
                 (2, 2, 1) => Self::gpu_list(ram, gpu, channel.base)?,
-                (2, 0 | 1, 1) => Self::gpu_block(ram, gpu, channel, sync)?,
+                (2, 0 | 1, _) => Self::gpu_block(ram, gpu, channel, sync)?,
                 (3, 0, 0) => Self::cdrom_block(ram, cdrom, channel)?,
                 (4, 0 | 1, _) => Self::spu_block(ram, spu, channel, sync)?,
                 (6, 0, 0) => Self::clear_ordering_table(ram, channel),
@@ -106,6 +105,54 @@ impl Dma {
             self.channels[idx].base = next_base & 0x00ff_ffff;
             self.channels[idx].control &= !(BUSY | TRIGGER);
             self.interrupt |= 1 << (24 + idx);
+        }
+        Ok(!pending && self.irq())
+    }
+
+    pub fn write_interrupt(&mut self, value: u32, mask: u32) -> bool {
+        let pending = self.irq();
+        let config = mask & 0x00ff_803f;
+        let acknowledge = value & mask & 0x7f00_0000;
+        self.interrupt = (self.interrupt & !(config | acknowledge)) | (value & config);
+        !pending && self.irq()
+    }
+
+    pub fn run_mdec(&mut self, ram: &mut [u8], mdec: &mut Mdec) -> Result<bool, Error> {
+        let pending = self.irq();
+        for index in 0..2 {
+            let channel = self.channels[index];
+            let sync = (channel.control >> 9) & 3;
+            let enabled = self.priority & (8 << (index * 4)) != 0;
+            let started = channel.control & BUSY != 0
+                && (sync != 0 || channel.control & TRIGGER != 0);
+            if !enabled || !started {
+                continue;
+            }
+            let blocks = if sync == 1 { transfer_count(channel.block >> 16) } else { 1 };
+            let count = u64::from(blocks) * u64::from(transfer_count(channel.block & 0xffff));
+            let input = index == 0;
+            if sync > 1 || (channel.control & 1 != 0) != input || count > (RAM_SIZE / 4) as u64 {
+                return Err(Error::UnsupportedDma { channel: index, control: channel.control });
+            }
+            if (input && !mdec.dma_in_ready())
+                || (!input && (!mdec.dma_out_ready() || count as usize > mdec.output_words()))
+            {
+                continue;
+            }
+            let mut address = channel.base;
+            let step = if channel.control & 2 != 0 { (-4_i32) as u32 } else { 4 };
+            for _ in 0..count {
+                if input {
+                    mdec.write(read_word(ram, address));
+                } else {
+                    let offset = (address & RAM_MASK) as usize;
+                    ram[offset..offset + 4].copy_from_slice(&mdec.read(true).to_le_bytes());
+                }
+                address = address.wrapping_add(step);
+            }
+            self.channels[index].base = address & 0x00ff_ffff;
+            self.channels[index].control &= !(BUSY | TRIGGER);
+            self.interrupt |= 1 << (24 + index);
         }
         Ok(!pending && self.irq())
     }
@@ -128,7 +175,7 @@ impl Dma {
         }
     }
 
-    fn gpu_block(ram: &[u8], gpu: &mut Gpu, channel: Channel, sync: u32) -> Result<u32, Error> {
+    fn gpu_block(ram: &mut [u8], gpu: &mut Gpu, channel: Channel, sync: u32) -> Result<u32, Error> {
         let blocks = if sync == 1 { transfer_count(channel.block >> 16) } else { 1 };
         let count = u64::from(blocks) * u64::from(transfer_count(channel.block & 0xffff));
         // Guard against pathological register values in a synchronous transfer.
@@ -138,7 +185,12 @@ impl Dma {
         let mut address = channel.base;
         let step = if channel.control & 2 != 0 { (-4_i32) as u32 } else { 4 };
         for _ in 0..count {
-            gpu.command(read_word(ram, address))?;
+            if channel.control & 1 != 0 {
+                gpu.command(read_word(ram, address))?;
+            } else {
+                let offset = (address & RAM_MASK) as usize;
+                ram[offset..offset + 4].copy_from_slice(&gpu.read_data().to_le_bytes());
+            }
             address = address.wrapping_add(step);
         }
         Ok(address)

@@ -285,16 +285,21 @@ impl EmuApp {
                 painter.galley(badge_rect.min + vec2(9.0, 4.0) * scale, badge, TEXT_PRIMARY);
             }
 
-            for slot in 0..8 {
-                let position = index + slot;
+            let carousel_clip = rect(20.0, 228.0, 1324.0, 234.0);
+            let card = painter.with_clip_rect(carousel_clip);
+            for position in index.saturating_sub(1)..=games.len().min(index + 7) {
                 let entry = games.get(position);
-                if position > games.len() { break; }
-                let area = if slot == 0 { rect(82.0, 241.0, 204.0, 204.0) }
-                    else { rect(302.0 + (slot - 1) as f32 * 157.0, 270.0, 144.0, 144.0) };
-                let clipped = area.intersect(rect(70.0, 228.0, 1274.0, 234.0));
+                let selected = position == index;
+                let area = if position < index {
+                    rect(-78.0, 270.0, 144.0, 144.0)
+                } else if selected {
+                    rect(82.0, 241.0, 204.0, 204.0)
+                } else {
+                    rect(302.0 + (position - index - 1) as f32 * 157.0, 270.0, 144.0, 144.0)
+                };
+                let clipped = area.intersect(carousel_clip);
                 let response = ui.interact(clipped, ui.id().with(("big_cover", position)), Sense::click());
-                let card = painter.with_clip_rect(rect(70.0, 228.0, 1274.0, 234.0));
-                if slot == 0 && self.big_picture.dock_cursor.is_none() {
+                if selected && self.big_picture.dock_cursor.is_none() {
                     let outline = area.expand(3.0 * scale);
                     card.rect_stroke(outline.expand(4.0 * scale), 17.0 * scale, Stroke::new(6.0 * scale, Color32::from_rgba_unmultiplied(245, 76, 81, 45)));
                     for (half, color) in [(false, Color32::from_rgb(91, 223, 244)), (true, ACCENT_LIGHT)] {
@@ -492,6 +497,7 @@ fn draw_box_art(
         ConsoleKind::GameBoyDmg => (Color32::from_rgb(167, 185, 108), Color32::from_rgb(34, 47, 36)),
         ConsoleKind::Snes => (ACCENT_LIGHT, Color32::from_rgb(52, 34, 51)),
         ConsoleKind::Ps1 => (Color32::from_rgb(128, 193, 245), Color32::from_rgb(30, 42, 59)),
+        ConsoleKind::N64 => (Color32::from_rgb(119, 218, 145), Color32::from_rgb(26, 57, 41)),
     };
     if let Some(texture) = artwork {
         let size = texture.size_vec2();

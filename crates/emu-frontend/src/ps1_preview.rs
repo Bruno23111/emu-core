@@ -100,7 +100,8 @@ fn emulate(mut machine: Ps1, shared: Arc<Shared>, audio: AudioSink, ctx: egui::C
 
         machine.set_pad_buttons(shared.buttons.load(Ordering::Relaxed));
         let elapsed = machine.run_frame();
-        let error = elapsed.as_ref().err().map(|&error| machine.describe_fault(error));
+        let card_error = machine.take_memory_card_error();
+        let error = elapsed.as_ref().err().map(|&error| machine.describe_fault(error)).or(card_error);
         if let Some(error) = &error {
             eprintln!("PS1: {error}");
         }
@@ -118,7 +119,9 @@ fn emulate(mut machine: Ps1, shared: Arc<Shared>, audio: AudioSink, ctx: egui::C
             std::mem::swap(&mut pixels, &mut output.pixels);
             output.size = size;
             output.ready = true;
-            output.error = error;
+            if error.is_some() {
+                output.error = error;
+            }
         }
         ctx.request_repaint();
         let Ok(clocks) = elapsed else { break };
@@ -200,6 +203,10 @@ impl Session {
     fn open(bios: &Path, disc: &Path) -> Result<Self, Box<dyn std::error::Error>> {
         let mut machine = Ps1::from_bios(&std::fs::read(bios)?)?;
         machine.insert_disc(Disc::open(disc)?);
+        let card = Path::new("save-states/ps1-slot1.mcr");
+        machine.mount_memory_card(card).map_err(|error| {
+            std::io::Error::new(error.kind(), format!("{}: {error}", card.display()))
+        })?;
         Ok(Self {
             machine: Some(machine),
             worker: None,

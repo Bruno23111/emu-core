@@ -16,6 +16,7 @@ use std::sync::Arc;
 use eframe::egui;
 use emu_core::{EmulatorCore, RGBA_BYTES_PER_PIXEL};
 use emu_gb::GameBoy;
+use emu_n64::N64;
 use emu_snes::Snes;
 
 use crate::app::EmuApp;
@@ -77,7 +78,7 @@ fn main() {
     if let Some(frames) = headless_frames {
         let Some(path) = rom_path else {
             eprintln!(
-                "Uso headless: {} <rom.gb> [frames] [--dump-ppm <saida.ppm>]",
+                "Uso headless: {} <rom> [frames] [--dump-ppm <saida.ppm>]",
                 args[0]
             );
             process::exit(1);
@@ -135,12 +136,10 @@ fn run_headless(rom_path: &PathBuf, frames: u64, dump_ppm: Option<&str>) {
         }
     };
 
-    let is_snes = rom_path
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("sfc") || e.eq_ignore_ascii_case("smc"));
-
-    let mut core: Box<dyn EmulatorCore> = if is_snes {
+    let extension = rom_path.extension().and_then(|ext| ext.to_str()).unwrap_or_default();
+    let mut core: Box<dyn EmulatorCore> = if extension.eq_ignore_ascii_case("z64") {
+        Box::new(N64::default())
+    } else if extension.eq_ignore_ascii_case("sfc") || extension.eq_ignore_ascii_case("smc") {
         Box::new(Snes::new())
     } else {
         Box::new(GameBoy::new())
@@ -153,6 +152,10 @@ fn run_headless(rom_path: &PathBuf, frames: u64, dump_ppm: Option<&str>) {
     let mut stdout = io::stdout().lock();
     for _ in 0..frames {
         core.step_frame();
+        if let Some(error) = core.runtime_error() {
+            eprintln!("{error}");
+            process::exit(1);
+        }
         let _ = core.take_audio_samples();
         let serial = core.take_serial_output();
         if !serial.is_empty() {

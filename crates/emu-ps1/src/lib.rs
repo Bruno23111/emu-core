@@ -6,6 +6,8 @@ mod dma;
 mod gpu;
 mod gte;
 mod joy;
+mod mdec;
+mod memory_card;
 mod spu;
 mod timers;
 
@@ -14,6 +16,7 @@ use dma::Dma;
 use gpu::Gpu;
 use gte::Gte;
 use joy::Joy;
+use mdec::Mdec;
 use spu::Spu;
 use timers::Timers;
 
@@ -70,6 +73,7 @@ pub struct Ps1 {
     gpu: Gpu,
     gte: Gte,
     joy: Joy,
+    mdec: Mdec,
     spu: Spu,
     timers: Timers,
     reached_vblank: bool,
@@ -102,6 +106,7 @@ impl Ps1 {
             gpu: Gpu::new(),
             gte: Gte::new(),
             joy: Joy::default(),
+            mdec: Mdec::new(),
             spu: Spu::new(),
             timers: Timers::new(),
             reached_vblank: false,
@@ -178,6 +183,16 @@ impl Ps1 {
 
     pub fn insert_disc(&mut self, disc: disc::Disc) {
         self.cdrom.insert(disc);
+    }
+
+    /// Mounts a raw 128 KiB Memory Card in slot 1, creating it if needed.
+    pub fn mount_memory_card(&mut self, path: &std::path::Path) -> std::io::Result<()> {
+        self.joy.memory_card = Some(memory_card::MemoryCard::open(path)?);
+        Ok(())
+    }
+
+    pub fn take_memory_card_error(&mut self) -> Option<String> {
+        self.joy.memory_card.as_mut().and_then(memory_card::MemoryCard::take_error)
     }
 
     /// Pressed digital pad buttons in PS1 serial order, with one meaning pressed.
@@ -574,8 +589,16 @@ impl Ps1 {
                     self.irq_mask = value as u16 & 0x7ff;
                     return Ok(());
                 }
+                (0x1f80_10f4..=0x1f80_10f7, 1 | 2) => {
+                    let shift = (physical & 3) * 8;
+                    let mask = (u32::MAX >> (32 - width * 8)) << shift;
+                    if self.dma.write_interrupt(value << shift, mask) {
+                        self.irq_status |= 1 << 3;
+                    }
+                    return Ok(());
+                }
                 (0x1f80_1080..=0x1f80_10f4, 4) if physical & 3 == 0 => {
-                    if self.dma.write(physical - 0x1f80_1080, value, &mut self.ram, &mut self.gpu, &mut self.cdrom, &mut self.spu)? {
+                    if self.dma.write(physical - 0x1f80_1080, value, &mut self.ram, &mut self.gpu, &mut self.cdrom, &mut self.spu, &mut self.mdec)? {
                         self.irq_status |= 1 << 3;
                     }
                     return Ok(());
@@ -607,6 +630,17 @@ impl Ps1 {
                 }
                 (0x1f80_1810, 4) => return self.gpu.command(value),
                 (0x1f80_1814, 4) => return self.gpu.control(value),
+                (0x1f80_1820 | 0x1f80_1824, 4) => {
+                    if physical == 0x1f80_1820 {
+                        self.mdec.write(value);
+                    } else {
+                        self.mdec.control(value);
+                    }
+                    if self.dma.run_mdec(&mut self.ram, &mut self.mdec)? {
+                        self.irq_status |= 1 << 3;
+                    }
+                    return Ok(());
+                }
                 _ => {}
             }
         }
@@ -643,6 +677,10 @@ impl Ps1 {
                 (0x1f80_1060, 4) => return Ok(self.ram_size_control),
                 (0x1f80_1070, 2 | 4) => return Ok(u32::from(self.irq_status)),
                 (0x1f80_1074, 2 | 4) => return Ok(u32::from(self.irq_mask)),
+                (0x1f80_10f4..=0x1f80_10f7, 1 | 2) => {
+                    let value = self.dma.read(0x74).unwrap() >> ((physical & 3) * 8);
+                    return Ok(value & (u32::MAX >> (32 - width * 8)));
+                }
                 (0x1f80_1080..=0x1f80_10f4, 4) => {
                     return self.dma.read(physical - 0x1f80_1080)
                         .ok_or(Error::UnmappedAddress(address));
@@ -656,6 +694,8 @@ impl Ps1 {
                 }
                 (0x1f80_1810, 4) => return Ok(self.gpu.read_data()),
                 (0x1f80_1814, 4) => return Ok(self.gpu.status(&self.timers)),
+                (0x1f80_1820, 4) => return Ok(self.mdec.read(false)),
+                (0x1f80_1824, 4) => return Ok(self.mdec.status()),
                 (0x1f80_1c00..=0x1f80_1e5e, 2 | 4) if physical as usize & (width - 1) == 0 => {
                     let offset = (physical - 0x1f80_1c00) as usize;
                     let low = u32::from(self.spu.read(offset));
@@ -746,5 +786,103 @@ fn read_le(memory: &[u8], offset: usize, width: usize) -> u32 {
         2 => u32::from(u16::from_le_bytes(memory[offset..offset + 2].try_into().unwrap())),
         4 => u32::from_le_bytes(memory[offset..offset + 4].try_into().unwrap()),
         _ => unreachable!("CPU memory access width"),
+    }
+}
+
+#[cfg(test)]
+mod gpu_tests {
+    use super::*;
+
+    #[test]
+    fn reads_vram_through_gpuread_and_dma2() {
+        const GP0: u32 = 0x1f80_1810;
+        const GP1: u32 = 0x1f80_1814;
+        const READY: u32 = (1 << 25) | (1 << 27);
+        let mut ps1 = Ps1::new(0);
+        let position = 0x01ff_03ff;
+        let size = 0x0001_0003;
+
+        for word in [0xa000_0000, position, size, 0x2222_1111, 0xffff_3333] {
+            ps1.store(GP0, 4, word).unwrap();
+        }
+        ps1.store(GP1, 4, 0x0400_0003).unwrap();
+        assert_eq!(ps1.read(GP1, 4).unwrap() & READY, 0);
+        for word in [0xc000_0000, position, size] {
+            ps1.store(GP0, 4, word).unwrap();
+        }
+        assert_eq!(ps1.read(GP1, 4).unwrap() & READY, READY);
+        assert_eq!(ps1.read(GP0, 4).unwrap(), 0x2222_1111);
+        assert_eq!(ps1.read(GP1, 4).unwrap() & READY, READY);
+        assert_eq!(ps1.read(GP0, 4).unwrap(), 0x0000_3333);
+        assert_eq!(ps1.read(GP1, 4).unwrap() & READY, 0);
+
+        for word in [0xc000_0000, position, size] {
+            ps1.store(GP0, 4, word).unwrap();
+        }
+        ps1.store(0x1f80_10f0, 4, 1 << 11).unwrap();
+        ps1.store(0x1f80_10a0, 4, 0x0100).unwrap();
+        ps1.store(0x1f80_10a4, 4, 0x0001_0002).unwrap();
+        ps1.store(0x1f80_10a8, 4, 0x0100_0200).unwrap();
+        assert_eq!(ps1.read(0x0100, 4).unwrap(), 0x2222_1111);
+        assert_eq!(ps1.read(0x0104, 4).unwrap(), 0x0000_3333);
+        assert_eq!(ps1.read(GP1, 4).unwrap() & READY, 0);
+
+        for word in [0xc100_0000, position, size] {
+            ps1.store(GP0, 4, word).unwrap();
+        }
+        assert_eq!(ps1.read(GP1, 4).unwrap() & READY, READY);
+        ps1.store(GP1, 4, 0x0100_0000).unwrap();
+        assert_eq!(ps1.read(GP1, 4).unwrap() & READY, 0);
+        ps1.store(GP1, 4, 0x1000_0007).unwrap();
+        assert_eq!(ps1.read(GP0, 4).unwrap(), 2);
+    }
+
+    #[test]
+    fn gpu_copy_wraps_vram_coordinates_and_respects_mask_bits() {
+        let mut gpu = Gpu::new();
+        for word in [0xa000_0000, 1023, 0x0001_0002, 0x2222_1111] {
+            gpu.command(word).unwrap();
+        }
+        for word in [0xa000_0000, 16, 0x0001_0002, 0x0000_8abc, 0xe600_0003] {
+            gpu.command(word).unwrap();
+        }
+        for word in [0x8000_0000, 1023, 16, 0x0001_0002, 0xc000_0000, 16, 0x0001_0002] {
+            gpu.command(word).unwrap();
+        }
+        assert_eq!(gpu.read_data(), 0xa222_8abc);
+    }
+}
+
+#[cfg(test)]
+mod mdec_tests {
+    use super::*;
+
+    #[test]
+    fn mdec_dma_decodes_an_rgb24_macroblock_and_signals_completion() {
+        let mut ps1 = Ps1::new(0);
+        ps1.store(0x1f80_1824, 4, 0x6000_0000).unwrap();
+        ps1.store(0x1f80_1820, 4, 0x3000_0006).unwrap();
+        ps1.store(0x1f80_10f0, 4, 0x88).unwrap();
+        ps1.store(0x1f80_10f6, 1, 0x82).unwrap();
+
+        for address in (0x100..0x118).step_by(4) {
+            ps1.store(address, 4, 0xfe00_0000).unwrap();
+        }
+
+        ps1.store(0x1f80_1090, 4, 0x400).unwrap();
+        ps1.store(0x1f80_1094, 4, 0x0006_0020).unwrap();
+        ps1.store(0x1f80_1098, 4, 0x0100_0200).unwrap();
+        assert_ne!(ps1.read(0x1f80_1098, 4).unwrap() & (1 << 24), 0);
+
+        ps1.store(0x1f80_1080, 4, 0x100).unwrap();
+        ps1.store(0x1f80_1084, 4, 0x0001_0006).unwrap();
+        ps1.store(0x1f80_1088, 4, 0x0100_0201).unwrap();
+        assert_eq!(ps1.read(0x1f80_1098, 4).unwrap() & (1 << 24), 0);
+        assert_eq!(&ps1.ram[0x400..0x700], &[0x80; 768]);
+        assert_eq!(ps1.read(0x1f80_10f7, 1).unwrap() & 0x82, 0x82);
+
+        ps1.store(0x1f80_10f7, 1, 0x02).unwrap();
+        assert_eq!(ps1.read(0x1f80_10f7, 1).unwrap() & 0x82, 0);
+        assert_eq!(ps1.read(0x1f80_10f6, 1).unwrap(), 0x82);
     }
 }

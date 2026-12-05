@@ -21,9 +21,11 @@ pub(crate) struct CdRom {
     irq_flags: u8,
     mode: u8,
     location: u32,
+    head: u32,
     next_sector: Option<u32>,
     countdown: u32,
     sector: Vec<u8>,
+    sector_pending: bool,
     data: VecDeque<u8>,
 }
 
@@ -39,9 +41,11 @@ impl CdRom {
             irq_flags: 0,
             mode: 0,
             location: 0,
+            head: 0,
             next_sector: None,
             countdown: 0,
             sector: Vec::new(),
+            sector_pending: false,
             data: VecDeque::new(),
         }
     }
@@ -79,7 +83,11 @@ impl CdRom {
             (2, 0) if self.parameters.len() < 16 => self.parameters.push(value),
             (2, 1) => self.irq_enable = value & 0x1f,
             (3, 0) if value & 0x80 == 0 => self.data.clear(),
-            (3, 0) if self.data.is_empty() => self.data.extend(self.sector.iter().copied()),
+            (3, 0) if self.sector_pending => {
+                self.data.clear();
+                self.data.extend(self.sector.iter().copied());
+                self.sector_pending = false;
+            }
             (3, 1) => {
                 self.irq_flags &= !(value & 0x1f);
                 if value & 0x40 != 0 {
@@ -115,7 +123,7 @@ impl CdRom {
         };
         let sector = if let Some(lba) = self.next_sector {
             if self.countdown == 0 {
-                (self.irq_flags == 0 && self.data.is_empty()).then_some(lba)
+                (self.irq_flags == 0).then_some(lba)
             } else {
                 self.countdown -= 1;
                 None
@@ -143,6 +151,14 @@ impl CdRom {
         let result = self.disc.as_mut().map(|disc| disc.read_raw_sector(lba));
         match result {
             Some(Ok(raw)) => {
+                self.head = lba;
+                self.next_sector = lba.checked_add(1);
+                self.countdown = self.sector_interval();
+                // Real-time Mode 2 audio goes to the XA decoder instead of
+                // the CPU's sector FIFO, even when audio playback is muted.
+                if self.mode & 0x40 != 0 && raw[15] == 2 && raw[18] & 0x44 == 0x44 {
+                    return;
+                }
                 let payload = if self.mode & 0x20 != 0 {
                     &raw[12..]
                 } else if raw[15] == 2 {
@@ -152,8 +168,7 @@ impl CdRom {
                 };
                 self.sector.clear();
                 self.sector.extend_from_slice(payload);
-                self.next_sector = lba.checked_add(1);
-                self.countdown = self.sector_interval();
+                self.sector_pending = true;
                 self.reply(1, &[self.status()]);
             }
             _ => {
@@ -228,17 +243,26 @@ impl CdRom {
                 if command == 0x0a {
                     self.mode = 0;
                     self.location = 0;
+                    self.head = 0;
                     self.sector.clear();
+                    self.sector_pending = false;
                     self.data.clear();
                 }
                 self.reply(3, &[status]);
                 self.reply(2, &[self.status()]);
             }
+            // CD audio is not routed to the SPU yet. The drive still acknowledges mute commands.
+            (0x0b | 0x0c, []) => self.reply(3, &[status]),
             (0x0e, [mode]) => {
                 self.mode = *mode;
                 self.reply(3, &[status]);
             }
             (0x0f, []) => self.reply(3, &[status, self.mode, 0, 0, 0]),
+            (0x11, []) if self.disc.is_some() => {
+                let [min, sec, frame] = sector_msf(self.head);
+                let [abs_min, abs_sec, abs_frame] = sector_msf(self.head.saturating_add(150));
+                self.reply(3, &[1, 1, min, sec, frame, abs_min, abs_sec, abs_frame]);
+            }
             (0x13, []) if self.disc.is_some() => self.reply(3, &[status, 1, 1]),
             (0x14, [track]) if self.disc.is_some() && matches!(track, 0 | 1) => {
                 let frames = if *track == 0 {
@@ -250,6 +274,7 @@ impl CdRom {
             }
             (0x15 | 0x16, []) if self.disc.is_some() => {
                 self.next_sector = None;
+                self.head = self.location;
                 self.reply(3, &[status]);
                 self.reply(2, &[self.status()]);
             }
@@ -267,6 +292,10 @@ impl CdRom {
             _ => self.error(0x40),
         }
     }
+}
+
+fn sector_msf(sector: u32) -> [u8; 3] {
+    [bcd(sector / 4500), bcd(sector / 75 % 60), bcd(sector % 75)]
 }
 
 fn from_bcd(value: u8) -> Option<u32> {

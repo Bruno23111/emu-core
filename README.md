@@ -2,7 +2,7 @@
 
 ![emu-core, uma central de emulação em Rust](docs/images/emu-core.png)
 
-Central de emulação em Rust para **Game Boy**, **Super Nintendo** e **PlayStation**. O projeto começou como um exercício para entender como Rust lida com memória e evoluiu para uma biblioteca que reúne três núcleos de emulação e pode ser navegada com teclado ou controle.
+Central de emulação em Rust para **Game Boy**, **Super Nintendo** e **PlayStation**, com um núcleo experimental de **Nintendo 64**. O projeto começou como um exercício para entender como Rust lida com memória e evoluiu para uma biblioteca navegável com teclado ou controle.
 
 ## Interface
 
@@ -26,7 +26,7 @@ Na raiz do repositório:
 cargo run --release -p emu-frontend
 ```
 
-Clique em **Pasta** e selecione a pasta principal da sua coleção. O aplicativo procura arquivos `.gb`, `.sfc`, `.smc` e `.cue` também nas subpastas. Use **Abrir ROM…** para selecionar um jogo individual.
+Clique em **Pasta** e selecione a pasta principal da sua coleção. O aplicativo procura arquivos `.gb`, `.sfc`, `.smc`, `.cue` e `.z64` também nas subpastas. Use **Abrir ROM…** para selecionar um jogo individual.
 
 ```text
 Emulacao/
@@ -46,7 +46,26 @@ Emulacao/
 
 O núcleo é experimental e suporta imagens BIN/CUE de faixa única. Mantenha o CUE junto do BIN que ele referencia. O frontend detecta automaticamente uma OpenBIOS de 512 KiB em `PS1/BIOS/openbios.bin`. Também é possível indicar outro arquivo em **Configurações**. O caminho escolhido tem prioridade.
 
-Os jogos de PS1 abrem em uma janela dedicada. **F11** alterna a tela cheia e **Esc** fecha a janela do jogo. A primeira fase de Crash Bandicoot foi validada com vídeo, controle e áudio estéreo. A compatibilidade varia por jogo, e o memory card ainda não foi implementado.
+Os jogos de PS1 abrem em uma janela dedicada. **F11** alterna a tela cheia e **Esc** fecha a janela do jogo. A primeira fase de Crash Bandicoot foi validada com vídeo, controle e áudio estéreo. A compatibilidade varia por jogo. Use a opção de salvar do próprio jogo para gravar no Memory Card do slot 1. O emulador cria o arquivo de 128 KiB em `save-states/ps1-slot1.mcr` no diretório de execução e compartilha esse cartão entre os jogos de PS1.
+
+### Nintendo 64
+
+O núcleo experimental abre cartuchos `.z64` big-endian por boot direto. A versão europeia de **Ocarina of Time (GameCube)** foi usada para validar a tela de título, a criação de um arquivo e a sequência de abertura. O RSP, a renderização do RDP e o áudio ainda têm cobertura parcial. O conteúdo da SRAM dura até encerrar a sessão.
+
+A primeira inicialização passa pela abertura do jogo antes de exibir **Press Start**. No teclado padrão, use **Enter** para Start, **Z** para A, **X** para B, **C** para o gatilho Z, **Q/E** para L/R e as **setas** para mover o analógico. **I/K/J/L** correspondem aos botões C de cima, baixo, esquerda e direita. No controle, use o analógico esquerdo para mover e o direito para os botões C.
+
+Gere a ROM de teste e abra-a diretamente no frontend:
+
+```bash
+cargo run -p emu-n64 --example color_bars -- /tmp/n64-color-bars.z64
+cargo run -p emu-frontend -- /tmp/n64-color-bars.z64
+```
+
+A ROM desenha quatro faixas horizontais em vermelho, verde, azul e branco. Para exportar a imagem sem abrir a janela:
+
+```bash
+cargo run -p emu-frontend -- /tmp/n64-color-bars.z64 3 --dump-ppm /tmp/n64-frame.ppm
+```
 
 ### Estados salvos do SNES
 
@@ -60,6 +79,7 @@ Use **F5** para salvar e **F8** para carregar, ou abra o menu **Estado** durante
 | [emu-gb](crates/emu-gb/) | Game Boy clássico (DMG), com CPU LR35902, renderização por linha, áudio de quatro canais e cartuchos ROM-only, MBC1 e MBC3. |
 | [emu-snes](crates/emu-snes/) | Super Nintendo, com CPU 65C816, vídeo, áudio e estados salvos. |
 | [emu-ps1](crates/emu-ps1/) | Núcleo autoral de PlayStation, com CPU MIPS, GTE, GPU, SPU, leitor de CD e controle digital. |
+| [emu-n64](crates/emu-n64/) | Núcleo experimental de Nintendo 64 com CPU VR4300, RSP, RDP, saída via VI e controle Joybus. |
 | [emu-frontend](crates/emu-frontend/) | Interface em egui, biblioteca, Big Picture, saída de áudio via cpal e suporte a controles via GilRs. |
 
 ### Execução sem interface

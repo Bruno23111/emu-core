@@ -6,7 +6,8 @@ const HEIGHT: usize = 512;
 pub(crate) struct Gpu {
     vram: Vec<u16>,
     packet: Vec<u32>,
-    upload: Option<Upload>,
+    upload: Option<VramTransfer>,
+    download: Option<VramTransfer>,
     display: (usize, usize),
     disabled: bool,
     mode: u32,
@@ -34,11 +35,33 @@ struct Texture {
     raw: bool,
 }
 
-struct Upload {
+struct VramTransfer {
     origin: (usize, usize),
     width: usize,
     pixels: usize,
-    written: usize,
+    transferred: usize,
+}
+
+impl VramTransfer {
+    fn new(x: usize, y: usize, w: usize, h: usize) -> Self {
+        let width = (w.wrapping_sub(1) & (WIDTH - 1)) + 1;
+        let height = (h.wrapping_sub(1) & (HEIGHT - 1)) + 1;
+        Self { origin: (x, y), width, pixels: width * height, transferred: 0 }
+    }
+
+    fn next_pixel(&mut self) -> Option<usize> {
+        if self.transferred == self.pixels {
+            return None;
+        }
+        let x = self.origin.0 + self.transferred % self.width;
+        let y = self.origin.1 + self.transferred / self.width;
+        self.transferred += 1;
+        Some((y % HEIGHT) * WIDTH + x % WIDTH)
+    }
+
+    fn finished(&self) -> bool {
+        self.transferred == self.pixels
+    }
 }
 
 impl Gpu {
@@ -47,6 +70,7 @@ impl Gpu {
             vram: vec![0; WIDTH * HEIGHT],
             packet: Vec::with_capacity(5),
             upload: None,
+            download: None,
             display: (0, 0),
             disabled: true,
             mode: 0,
@@ -72,21 +96,38 @@ impl Gpu {
             self.mode & 0x20 != 0,
             self.mode & 4 != 0,
         );
-        let dma_ready = u32::from(matches!(self.dma_direction, 1 | 2));
-        (1 << 26) | (1 << 28)
+        let read_ready = self.download.is_some();
+        let dma_ready = match self.dma_direction {
+            1 | 2 => true,
+            3 => read_ready,
+            _ => false,
+        };
+        (1 << 26) | (u32::from(read_ready) << 27) | (1 << 28)
             | (self.draw_mode & 0x7ff)
             | (u32::from(self.mask) << 11)
             | (u32::from(field) << 13)
             | (u32::from(odd_line) << 31)
             | (self.dma_direction << 29)
-            | (dma_ready << 25)
+            | (u32::from(dma_ready) << 25)
             | (u32::from(self.disabled) << 23)
             | ((self.mode & 0x3f) << 17)
             | ((self.mode & 0x40) << 10)
     }
 
-    pub fn read_data(&self) -> u32 {
-        self.read_latch
+    pub fn read_data(&mut self) -> u32 {
+        let Some(download) = &mut self.download else {
+            return self.read_latch;
+        };
+        let mut word = 0;
+        for shift in [0, 16] {
+            if let Some(index) = download.next_pixel() {
+                word |= u32::from(self.vram[index]) << shift;
+            }
+        }
+        if download.finished() {
+            self.download = None;
+        }
+        word
     }
 
     pub fn control(&mut self, word: u32) -> Result<(), Error> {
@@ -99,13 +140,14 @@ impl Gpu {
             0x01 => {
                 self.packet.clear();
                 self.upload = None;
+                self.download = None;
             }
             0x02 => {} // No GPU interrupt is pending in this implementation.
             0x03 => self.disabled = word & 1 != 0,
             0x04 => self.dma_direction = word & 3,
             0x05 => self.display = ((word as usize & 0x3ff) & !1, (word as usize >> 10) & 0x1ff),
             0x06 | 0x07 => {} // Timing registers do not affect the static preview.
-            0x08 if word & 0x10 == 0 => self.mode = word & 0x7f,
+            0x08 => self.mode = word & 0x7f,
             0x10..=0x1f => {
                 let position = |(x, y): (i32, i32)| (x as u32 & 0x3ff) | ((y as u32 & 0x1ff) << 10);
                 self.read_latch = match word & 15 {
@@ -126,15 +168,10 @@ impl Gpu {
     pub fn command(&mut self, word: u32) -> Result<(), Error> {
         if let Some(upload) = &mut self.upload {
             for pixel in [word as u16, (word >> 16) as u16] {
-                if upload.written == upload.pixels {
-                    break;
-                }
-                let x = upload.origin.0 + upload.written % upload.width;
-                let y = upload.origin.1 + upload.written / upload.width;
-                write_pixel(&mut self.vram[(y % HEIGHT) * WIDTH + x % WIDTH], pixel, self.mask);
-                upload.written += 1;
+                let Some(index) = upload.next_pixel() else { break };
+                write_pixel(&mut self.vram[index], pixel, self.mask);
             }
-            if upload.written == upload.pixels {
+            if upload.finished() {
                 self.upload = None;
             }
             return Ok(());
@@ -235,7 +272,17 @@ impl Gpu {
                     self.textured_rectangle(header, position, texture, size);
                 }
             }
-            0x02 | 0x60 | 0xa0 => {
+            0x80..=0x9f => {
+                self.packet.push(word);
+                if self.packet.len() == 4 {
+                    let source = self.packet[1];
+                    let destination = self.packet[2];
+                    let size = self.packet[3];
+                    self.packet.clear();
+                    self.copy_vram(source, destination, size);
+                }
+            }
+            0x02 | 0x60 | 0xa0 | 0xc0..=0xdf => {
                 self.packet.push(word);
                 if self.packet.len() == 3 {
                     let header = self.packet[0];
@@ -250,6 +297,27 @@ impl Gpu {
         Ok(())
     }
 
+    fn copy_vram(&mut self, source: u32, destination: u32, size: u32) {
+        let width = ((size as usize).wrapping_sub(1) & (WIDTH - 1)) + 1;
+        let height = (((size >> 16) as usize).wrapping_sub(1) & (HEIGHT - 1)) + 1;
+        let (sx, sy) = (source as usize & (WIDTH - 1), (source >> 16) as usize & (HEIGHT - 1));
+        let (dx, dy) = (destination as usize & (WIDTH - 1), (destination >> 16) as usize & (HEIGHT - 1));
+        let mut pixels = [0; 128];
+        for y in 0..height {
+            let from = ((sy + y) % HEIGHT) * WIDTH;
+            let to = ((dy + y) % HEIGHT) * WIDTH;
+            for start in (0..width).step_by(pixels.len()) {
+                let count = pixels.len().min(width - start);
+                for (x, pixel) in pixels[..count].iter_mut().enumerate() {
+                    *pixel = self.vram[from + (sx + start + x) % WIDTH];
+                }
+                for (x, &pixel) in pixels[..count].iter().enumerate() {
+                    write_pixel(&mut self.vram[to + (dx + start + x) % WIDTH], pixel, self.mask);
+                }
+            }
+        }
+    }
+
     fn draw_packet(&mut self, command: u32, color: u32, position: u32, size: u32) {
         let x = position as usize & 0x3ff;
         let y = (position as usize >> 16) & 0x1ff;
@@ -257,11 +325,8 @@ impl Gpu {
         let h = (size as usize >> 16) & 0x1ff;
         let pixel = rgb15(color);
         match command {
-            0xa0 => {
-                let width = (w.wrapping_sub(1) & 0x3ff) + 1;
-                let height = (h.wrapping_sub(1) & 0x1ff) + 1;
-                self.upload = Some(Upload { origin: (x, y), width, pixels: width * height, written: 0 });
-            }
+            0xa0 => self.upload = Some(VramTransfer::new(x, y, w, h)),
+            0xc0..=0xdf => self.download = Some(VramTransfer::new(x, y, w, h)),
             0x02 => {
                 for row in y..y + h {
                     for col in (x & !15)..(x & !15) + ((w + 15) & !15) {
@@ -444,6 +509,14 @@ impl Gpu {
         let [width, height] = self.display_size();
         image.reserve(width * height * 3);
         for y in self.display.1..self.display.1 + height {
+            if self.mode & 0x10 != 0 && !self.disabled {
+                for index in 0..width * 3 {
+                    let byte = self.display.0 * 2 + index;
+                    let word = self.vram[(y % HEIGHT) * WIDTH + (byte / 2) % WIDTH];
+                    image.push(word.to_le_bytes()[byte % 2]);
+                }
+                continue;
+            }
             for x in self.display.0..self.display.0 + width {
                 let pixel = if self.disabled { 0 } else { self.vram[(y % HEIGHT) * WIDTH + x % WIDTH] };
                 for shift in [0, 5, 10] {

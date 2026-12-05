@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 use eframe::egui::{self, Align2, Color32, FontId, Margin, RichText, Rounding, Sense, Stroke, Vec2};
 use emu_core::{EmulatorCore, JoypadState, RGBA_BYTES_PER_PIXEL};
 use emu_gb::GameBoy;
+use emu_n64::N64;
 use emu_snes::{Snes, NTSC_FRAME_DURATION_SECS};
 
 use crate::audio::AudioOutput;
@@ -29,6 +30,8 @@ const BADGE_TEAL_FG: Color32 = ACCENT_LIGHT;
 const TEXT_PRIMARY: Color32 = Color32::from_rgb(0xE6, 0xEB, 0xF0);
 const TEXT_MUTED: Color32 = Color32::from_rgb(0x8B, 0x94, 0x9E);
 
+const FAVORITE_GOLD: Color32 = Color32::from_rgb(0xFF, 0xCD, 0x65);
+
 const DMG_FRAME_DURATION_SECS: f64 = 1.0 / 59.7275;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -44,6 +47,7 @@ enum ConsoleKind {
     GameBoyDmg,
     Snes,
     Ps1,
+    N64,
 }
 
 impl ConsoleKind {
@@ -51,6 +55,8 @@ impl ConsoleKind {
         let extension = path.extension().and_then(|ext| ext.to_str()).unwrap_or_default();
         if extension.eq_ignore_ascii_case("cue") {
             Self::Ps1
+        } else if extension.eq_ignore_ascii_case("z64") {
+            Self::N64
         } else if extension.eq_ignore_ascii_case("sfc") || extension.eq_ignore_ascii_case("smc") {
             Self::Snes
         } else {
@@ -63,6 +69,7 @@ impl ConsoleKind {
             Self::GameBoyDmg => "Game Boy (DMG)",
             Self::Snes => "Super Nintendo (SNES)",
             Self::Ps1 => "PlayStation (PS1)",
+            Self::N64 => "Nintendo 64",
         }
     }
 
@@ -71,6 +78,7 @@ impl ConsoleKind {
             Self::GameBoyDmg => "DMG",
             Self::Snes => "SNES",
             Self::Ps1 => "PS1",
+            Self::N64 => "N64",
         }
     }
 
@@ -83,6 +91,7 @@ impl ConsoleKind {
             Self::GameBoyDmg => "emu-gb v0.1.0",
             Self::Snes => "emu-snes v0.1.0",
             Self::Ps1 => "emu-ps1 v0.1.0",
+            Self::N64 => "emu-n64 experimental",
         }
     }
 }
@@ -93,6 +102,7 @@ enum PlatformFilter {
     GameBoyDmg,
     Snes,
     Ps1,
+    N64,
     RecentPlayed,
     Favorites,
 }
@@ -229,7 +239,7 @@ impl EmuApp {
                 if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
                     directories.push(path);
                 } else if path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
-                    ["gb", "sfc", "smc", "cue"].iter().any(|ext| e.eq_ignore_ascii_case(ext))
+                    ["gb", "sfc", "smc", "cue", "z64"].iter().any(|ext| e.eq_ignore_ascii_case(ext))
                 }) && path.is_file() {
                     paths.push(path);
                 }
@@ -276,6 +286,7 @@ impl EmuApp {
                     PlatformFilter::GameBoyDmg => entry.console == ConsoleKind::GameBoyDmg,
                     PlatformFilter::Snes => entry.console == ConsoleKind::Snes,
                     PlatformFilter::Ps1 => entry.console == ConsoleKind::Ps1,
+                    PlatformFilter::N64 => entry.console == ConsoleKind::N64,
                     PlatformFilter::RecentPlayed => {
                         self.config.recent_roms.iter().any(|p| p == &entry.path)
                     }
@@ -305,6 +316,7 @@ impl EmuApp {
         let mut next_core: Box<dyn EmulatorCore> = match console {
             ConsoleKind::GameBoyDmg => Box::new(GameBoy::new()),
             ConsoleKind::Snes => Box::new(Snes::new()),
+            ConsoleKind::N64 => Box::new(N64::default()),
             ConsoleKind::Ps1 => {
                 self.launch_ps1(path);
                 return;
@@ -326,13 +338,13 @@ impl EmuApp {
                     self.error_message = None;
                     self.state_feedback = None;
                     self.frame_accumulator = 0.0;
-                    self.last_tick = Instant::now();
                     self.fps_sample_time = 0.0;
                     self.fps_sample_frames = 0;
                     self.fps_estimate = 0.0;
-                    self.audio.clear();
+                    self.audio.configure_main_console(console == ConsoleKind::N64);
                     self.config.add_recent_rom(path);
                     self.refresh_library();
+                    self.last_tick = Instant::now();
                 }
                 Err(err) => {
                     self.error_message = Some(err);
@@ -420,9 +432,10 @@ impl EmuApp {
 
     fn open_rom_dialog(&mut self) {
         let mut dialog = rfd::FileDialog::new()
-            .add_filter("Jogos", &["gb", "sfc", "smc", "cue"])
+            .add_filter("Jogos", &["gb", "sfc", "smc", "cue", "z64"])
             .add_filter("Game Boy", &["gb"])
             .add_filter("Super Nintendo", &["sfc", "smc"])
+            .add_filter("Nintendo 64", &["z64"])
             .add_filter("PlayStation", &["cue"]);
         if let Some(folder) = &self.config.roms_folder {
             dialog = dialog.set_directory(folder);
@@ -451,11 +464,30 @@ impl EmuApp {
 
         let joypad = self.read_joypad(ctx);
         self.core.set_joypad(joypad);
+        if self.active_console == ConsoleKind::N64 {
+            use egui::Key;
+            use gilrs::Axis;
+            let [x, y, c_x, c_y] = if self.capturing_key.is_some() {
+                [0.0; 4]
+            } else {
+                self.player_gamepad().map_or([0.0; 4], |pad| {
+                    [Axis::LeftStickX, Axis::LeftStickY, Axis::RightStickX, Axis::RightStickY]
+                        .map(|axis| pad.value(axis))
+                })
+            };
+            let c_buttons = ctx.input(|input| {
+                [(Key::I, c_y), (Key::K, -c_y), (Key::J, -c_x), (Key::L, c_x)]
+                    .map(|(key, axis)| self.capturing_key.is_none() && (axis > 0.5 || input.key_down(key)))
+            });
+            self.core.set_analog_stick(x, y);
+            self.core.set_auxiliary_directions(c_buttons);
+        }
 
         let speed = if self.fast_forward { 2.0 } else { 1.0 };
         let frame_duration = match self.active_console {
             ConsoleKind::GameBoyDmg => DMG_FRAME_DURATION_SECS,
             ConsoleKind::Snes => NTSC_FRAME_DURATION_SECS,
+            ConsoleKind::N64 => self.core.frame_duration_secs(),
             ConsoleKind::Ps1 => unreachable!("PS1 uses its own frame scheduler"),
         };
         const MAX_STEPS: u32 = 4;
@@ -470,6 +502,11 @@ impl EmuApp {
             self.audio.push_samples(&samples);
             self.frame_accumulator -= frame_duration;
             steps += 1;
+            if let Some(error) = self.core.runtime_error() {
+                self.error_message = Some(error.to_owned());
+                self.running = false;
+                break;
+            }
         }
 
         self.fps_sample_time += dt;
@@ -542,9 +579,10 @@ impl EmuApp {
         let y = axis(Axis::LeftStickY);
         let (a, b) = match self.active_console {
             ConsoleKind::GameBoyDmg => (Button::South, Button::West),
-            ConsoleKind::Snes | ConsoleKind::Ps1 => (Button::East, Button::South),
+            ConsoleKind::Snes | ConsoleKind::Ps1 | ConsoleKind::N64 => (Button::East, Button::South),
         };
 
+        let n64 = self.active_console == ConsoleKind::N64;
         ctx.input(|i| {
             let down = |btn: ControlButton| -> bool {
                 self.config
@@ -553,16 +591,16 @@ impl EmuApp {
                     .is_some_and(|k| i.key_down(k))
             };
             JoypadState {
-                up: down(ControlButton::Up) || pressed(Button::DPadUp) || y > 0.5,
-                down: down(ControlButton::Down) || pressed(Button::DPadDown) || y < -0.5,
-                left: down(ControlButton::Left) || pressed(Button::DPadLeft) || x < -0.5,
-                right: down(ControlButton::Right) || pressed(Button::DPadRight) || x > 0.5,
+                up: down(ControlButton::Up) || pressed(Button::DPadUp) || (!n64 && y > 0.5),
+                down: down(ControlButton::Down) || pressed(Button::DPadDown) || (!n64 && y < -0.5),
+                left: down(ControlButton::Left) || pressed(Button::DPadLeft) || (!n64 && x < -0.5),
+                right: down(ControlButton::Right) || pressed(Button::DPadRight) || (!n64 && x > 0.5),
                 a: down(ControlButton::A) || pressed(a),
                 b: down(ControlButton::B) || pressed(b) || (self.active_console == ConsoleKind::GameBoyDmg && pressed(Button::East)),
-                x: pressed(Button::North),
+                x: pressed(Button::North) || (n64 && (pressed(Button::LeftTrigger2) || i.key_down(egui::Key::C))),
                 y: pressed(Button::West),
-                l: pressed(Button::LeftTrigger),
-                r: pressed(Button::RightTrigger),
+                l: pressed(Button::LeftTrigger) || (n64 && i.key_down(egui::Key::Q)),
+                r: pressed(Button::RightTrigger) || (n64 && i.key_down(egui::Key::E)),
                 start: down(ControlButton::Start) || pressed(Button::Start),
                 select: down(ControlButton::Select) || i.modifiers.shift || pressed(Button::Select),
             }
@@ -1037,6 +1075,15 @@ impl EmuApp {
                     self.active_tab = HubTab::Library;
                 }
 
+                let n64_count = self.library_roms.iter().filter(|rom| rom.console == ConsoleKind::N64).count();
+                if self.platform_button(
+                    ui, "pf_n64", "[64]", "Nintendo 64", Some(&n64_count.to_string()),
+                    None, self.platform_filter == PlatformFilter::N64,
+                ) {
+                    self.platform_filter = PlatformFilter::N64;
+                    self.active_tab = HubTab::Library;
+                }
+
                 ui.add_space(12.0);
                 ui.separator();
                 ui.add_space(8.0);
@@ -1057,8 +1104,8 @@ impl EmuApp {
                 if self.platform_button(
                     ui,
                     "pf_fav",
-                    "*",
-                    "Favorites",
+                    "★",
+                    "Favoritos",
                     Some(&self.config.favorites.len().to_string()),
                     None,
                     self.platform_filter == PlatformFilter::Favorites,
@@ -1130,7 +1177,13 @@ impl EmuApp {
             .inner_margin(Margin::symmetric(8.0, 7.0))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new(format!("{}  {}", icon, title)).size(12.5).color(fg));
+                    if icon == "★" {
+                        let (rect, _) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
+                        paint_star(ui.painter(), rect.center(), 6.5, FAVORITE_GOLD, true);
+                        ui.label(RichText::new(title).size(12.5).color(fg));
+                    } else {
+                        ui.label(RichText::new(format!("{icon}  {title}")).size(12.5).color(fg));
+                    }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if let Some(c) = count {
                             ui.label(RichText::new(c).size(11.5).color(TEXT_MUTED));
@@ -1322,6 +1375,7 @@ impl EmuApp {
             PlatformFilter::GameBoyDmg => "Game Boy",
             PlatformFilter::Snes => "Super Nintendo",
             PlatformFilter::Ps1 => "PlayStation",
+            PlatformFilter::N64 => "Nintendo 64",
             PlatformFilter::RecentPlayed => "Jogos recentes",
             PlatformFilter::Favorites => "Favoritos",
         };
@@ -1363,7 +1417,7 @@ impl EmuApp {
                     ui.heading(if empty_library { "Sua biblioteca está vazia" } else { "Nenhum jogo neste filtro" });
                     ui.add_space(6.0);
                     if empty_library {
-                        ui.label(RichText::new("Escolha a pasta da sua biblioteca. Os jogos de Game Boy, SNES e PlayStation podem ficar em subpastas por console.").color(TEXT_MUTED));
+                        ui.label(RichText::new("Escolha a pasta da sua biblioteca. Os jogos de Game Boy, SNES, PlayStation e Nintendo 64 podem ficar em subpastas por console.").color(TEXT_MUTED));
                         ui.add_space(12.0);
                         ui.horizontal(|ui| {
                             if ui.button("Escolher pasta").clicked() {
@@ -1373,9 +1427,15 @@ impl EmuApp {
                                 self.open_rom_dialog();
                             }
                         });
-                    } else if ui.button("Mostrar todos os jogos").clicked() {
-                        self.search_query.clear();
-                        self.platform_filter = PlatformFilter::AllGames;
+                    } else {
+                        if self.platform_filter == PlatformFilter::Favorites && self.search_query.is_empty() {
+                            ui.label(RichText::new("Clique na estrela ao lado de um jogo para adicioná-lo aos favoritos.").color(TEXT_MUTED));
+                            ui.add_space(8.0);
+                        }
+                        if ui.button("Mostrar todos os jogos").clicked() {
+                            self.search_query.clear();
+                            self.platform_filter = PlatformFilter::AllGames;
+                        }
                     }
                 });
             return;
@@ -1423,7 +1483,7 @@ impl EmuApp {
                                             to_launch = Some(entry.path.clone());
                                         }
                                         let fav = self.config.is_favorite(&entry.path);
-                                        if ui.button(if fav { "[*]" } else { "[ ]" }).clicked() {
+                                        if favorite_button(ui, fav).clicked() {
                                             to_toggle_fav = Some(entry.path.clone());
                                         }
                                         ui.label(
@@ -1515,10 +1575,7 @@ impl EmuApp {
                                                 egui::Layout::right_to_left(egui::Align::Center),
                                                 |ui| {
                                                     let fav = self.config.is_favorite(&entry.path);
-                                                    if ui
-                                                        .small_button(if fav { "Favorito" } else { "Favoritar" })
-                                                        .on_hover_text(if fav { "Remover dos favoritos" } else { "Adicionar aos favoritos" })
-                                                        .clicked()
+                                                    if favorite_button(ui, fav).clicked()
                                                     {
                                                         to_toggle_fav = Some(entry.path.clone());
                                                     }
@@ -1590,7 +1647,7 @@ impl EmuApp {
         ui.add_space(12.0);
         for (name, desc) in [
             ("PlayStation", "Experimental · BIN/CUE · controle digital"),
-            ("Nintendo 64", "Planned — MIPS VR4300 + RDP"),
+            ("Nintendo 64", "Experimental · cartuchos Z64 · controle analógico"),
             ("Nintendo 3DS", "Planned — ARM11 + PICA200"),
         ] {
             egui::Frame::none()
@@ -1956,6 +2013,57 @@ impl Drop for EmuApp {
     }
 }
 
+fn favorite_button(ui: &mut egui::Ui, favorite: bool) -> egui::Response {
+    let action = if favorite {
+        "Remover dos favoritos"
+    } else {
+        "Adicionar aos favoritos"
+    };
+    let response = ui
+        .add(egui::Button::new("").small().min_size(Vec2::new(24.0, 16.0)).selected(favorite))
+        .on_hover_text(action)
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, ui.is_enabled(), favorite, action)
+    });
+    let color = if favorite || response.hovered() {
+        FAVORITE_GOLD
+    } else {
+        TEXT_MUTED
+    };
+    paint_star(ui.painter(), response.rect.center(), 6.5, color, favorite);
+    response
+}
+
+fn paint_star(
+    painter: &egui::Painter,
+    center: egui::Pos2,
+    radius: f32,
+    color: Color32,
+    filled: bool,
+) {
+    let points: Vec<_> = (0..10)
+        .map(|index| {
+            let angle = index as f32 * std::f32::consts::TAU / 10.0
+                - std::f32::consts::FRAC_PI_2;
+            let distance = if index % 2 == 0 { radius } else { radius * 0.46 };
+            center + Vec2::angled(angle) * distance
+        })
+        .collect();
+    if filled {
+        let mut mesh = egui::Mesh::default();
+        mesh.colored_vertex(center, color);
+        for &point in &points {
+            mesh.colored_vertex(point, color);
+        }
+        for index in 0..10 {
+            mesh.add_triangle(0, index + 1, (index + 1) % 10 + 1);
+        }
+        painter.add(egui::Shape::mesh(mesh));
+    }
+    painter.add(egui::Shape::closed_line(points, Stroke::new(1.25_f32, color)));
+}
+
 fn load_app_icon_texture(ctx: &egui::Context) -> Option<egui::TextureHandle> {
     let bytes = include_bytes!("../assets/icon.png");
     let img = image::load_from_memory(bytes)
@@ -2125,7 +2233,7 @@ fn load_or_capture_cover(ctx: &egui::Context, rom_path: &Path) -> Option<egui::T
     let mut core: Box<dyn EmulatorCore> = match console {
         ConsoleKind::GameBoyDmg => Box::new(GameBoy::new()),
         ConsoleKind::Snes => Box::new(Snes::new()),
-        ConsoleKind::Ps1 => return None,
+        ConsoleKind::Ps1 | ConsoleKind::N64 => return None,
     };
     let rom_bytes = fs::read(rom_path).ok()?;
     core.load_rom(&rom_bytes).ok()?;

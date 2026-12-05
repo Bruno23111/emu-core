@@ -61,7 +61,7 @@ impl Gte {
 
     pub fn execute(&mut self, opcode: u32) -> bool {
         let function = opcode & 63;
-        if !matches!(function, 0x01 | 0x06 | 0x0c | 0x10 | 0x11 | 0x12 | 0x1b | 0x1e | 0x20 | 0x28 | 0x2a | 0x2d | 0x2e | 0x30 | 0x3f) {
+        if !matches!(function, 0x01 | 0x06 | 0x0c | 0x10 | 0x11 | 0x12 | 0x1b | 0x1e | 0x20 | 0x28 | 0x29 | 0x2a | 0x2d | 0x2e | 0x30 | 0x3d..=0x3f) {
             return false;
         }
         let shift = if opcode & (1 << 19) != 0 { 12 } else { 0 };
@@ -97,6 +97,26 @@ impl Gte {
                     };
                     self.depth_cue_color(start, shift, limit);
                 }
+            }
+            0x29 => {
+                let color = self.data[6];
+                let ir = self.vector(3);
+                let base = std::array::from_fn(|channel| {
+                    (i64::from((color >> (8 * channel)) & 0xff) * ir[channel]) << 4
+                });
+                self.depth_cue_color(base, shift, limit);
+            }
+            0x3d | 0x3e => {
+                let factor = sign16(self.data[8]);
+                for (channel, component) in self.vector(3).into_iter().enumerate() {
+                    let base = if function == 0x3e {
+                        i64::from(self.data[25 + channel] as i32) << shift
+                    } else {
+                        0
+                    };
+                    self.set_mac_ir(channel, base + component * factor, shift, limit);
+                }
+                self.push_color();
             }
             0x12 => {
                 let select = ((opcode >> 17) & 3) as usize;
@@ -279,4 +299,22 @@ impl Gte {
 
 fn sign16(word: u32) -> i64 {
     i64::from(word as i16)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gte_dcpl_interpolates_the_modulated_color_towards_the_far_color() {
+        let mut gte = Gte::new();
+        gte.write_data(6, 0x2940_6080);
+        gte.write_data(8, 2048);
+        for channel in 0..3 {
+            gte.write_data(9 + channel, 4096);
+            gte.write_control(21 + channel, 0);
+        }
+        assert!(gte.execute(0x4a68_0029));
+        assert_eq!(gte.read_data(22), 0x2920_3040);
+    }
 }

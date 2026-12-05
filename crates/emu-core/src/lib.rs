@@ -32,6 +32,11 @@ pub trait EmulatorCore {
     /// Returns the native resolution of the emulated console.
     fn video_spec(&self) -> VideoSpec;
 
+    /// Duration of one video frame at the core's nominal refresh rate.
+    fn frame_duration_secs(&self) -> f64 {
+        1.0 / 60.0
+    }
+
     /// Loads a ROM image into the core, returning a human-readable error if invalid.
     fn load_rom(&mut self, rom: &[u8]) -> Result<(), String>;
 
@@ -41,11 +46,22 @@ pub trait EmulatorCore {
     /// Advances the emulation by one complete video frame.
     fn step_frame(&mut self);
 
+    /// Returns a fatal emulation error, if the core has stopped.
+    fn runtime_error(&self) -> Option<&str> {
+        None
+    }
+
     /// Returns the current framebuffer in RGBA8888 format (`width * height * 4` bytes).
     fn framebuffer_rgba(&self) -> &[u8];
 
     /// Updates the current joypad button state.
     fn set_joypad(&mut self, state: JoypadState);
+
+    /// Updates the primary analog stick in the range -1 to 1, with positive Y up.
+    fn set_analog_stick(&mut self, _x: f32, _y: f32) {}
+
+    /// Updates auxiliary directional buttons in up, down, left, right order.
+    fn set_auxiliary_directions(&mut self, _directions: [bool; 4]) {}
 
     /// Returns the identifier of the loaded cartridge for per-ROM save states.
     fn save_state_id(&self) -> Option<u64> {
