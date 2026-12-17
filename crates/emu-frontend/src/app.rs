@@ -45,6 +45,7 @@ enum HubTab {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ConsoleKind {
     GameBoyDmg,
+    GameBoyAdvance,
     Snes,
     Ps1,
     N64,
@@ -55,6 +56,8 @@ impl ConsoleKind {
         let extension = path.extension().and_then(|ext| ext.to_str()).unwrap_or_default();
         if extension.eq_ignore_ascii_case("cue") {
             Self::Ps1
+        } else if extension.eq_ignore_ascii_case("gba") {
+            Self::GameBoyAdvance
         } else if extension.eq_ignore_ascii_case("z64") {
             Self::N64
         } else if extension.eq_ignore_ascii_case("sfc") || extension.eq_ignore_ascii_case("smc") {
@@ -67,6 +70,7 @@ impl ConsoleKind {
     fn label(self) -> &'static str {
         match self {
             Self::GameBoyDmg => "Game Boy (DMG)",
+            Self::GameBoyAdvance => "Game Boy Advance",
             Self::Snes => "Super Nintendo (SNES)",
             Self::Ps1 => "PlayStation (PS1)",
             Self::N64 => "Nintendo 64",
@@ -76,6 +80,7 @@ impl ConsoleKind {
     fn short_tag(self) -> &'static str {
         match self {
             Self::GameBoyDmg => "DMG",
+            Self::GameBoyAdvance => "GBA",
             Self::Snes => "SNES",
             Self::Ps1 => "PS1",
             Self::N64 => "N64",
@@ -89,6 +94,8 @@ impl ConsoleKind {
     fn engine_label(self) -> &'static str {
         match self {
             Self::GameBoyDmg => "emu-gb v0.1.0",
+            Self::GameBoyAdvance if crate::mgba_library().is_some() => "mGBA (Libretro)",
+            Self::GameBoyAdvance => "emu-gba experimental",
             Self::Snes => "emu-snes v0.1.0",
             Self::Ps1 => "emu-ps1 v0.1.0",
             Self::N64 => "emu-n64 experimental",
@@ -100,6 +107,7 @@ impl ConsoleKind {
 enum PlatformFilter {
     AllGames,
     GameBoyDmg,
+    GameBoyAdvance,
     Snes,
     Ps1,
     N64,
@@ -239,7 +247,7 @@ impl EmuApp {
                 if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
                     directories.push(path);
                 } else if path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
-                    ["gb", "sfc", "smc", "cue", "z64"].iter().any(|ext| e.eq_ignore_ascii_case(ext))
+                    ["gb", "gba", "sfc", "smc", "cue", "z64"].iter().any(|ext| e.eq_ignore_ascii_case(ext))
                 }) && path.is_file() {
                     paths.push(path);
                 }
@@ -284,6 +292,7 @@ impl EmuApp {
                 match self.platform_filter {
                     PlatformFilter::AllGames => true,
                     PlatformFilter::GameBoyDmg => entry.console == ConsoleKind::GameBoyDmg,
+                    PlatformFilter::GameBoyAdvance => entry.console == ConsoleKind::GameBoyAdvance,
                     PlatformFilter::Snes => entry.console == ConsoleKind::Snes,
                     PlatformFilter::Ps1 => entry.console == ConsoleKind::Ps1,
                     PlatformFilter::N64 => entry.console == ConsoleKind::N64,
@@ -313,46 +322,55 @@ impl EmuApp {
 
     fn launch_rom(&mut self, path: &Path) {
         let console = ConsoleKind::from_path(path);
-        let mut next_core: Box<dyn EmulatorCore> = match console {
-            ConsoleKind::GameBoyDmg => Box::new(GameBoy::new()),
-            ConsoleKind::Snes => Box::new(Snes::new()),
-            ConsoleKind::N64 => Box::new(N64::default()),
-            ConsoleKind::Ps1 => {
-                self.launch_ps1(path);
-                return;
-            }
-        };
-
-        match fs::read(path) {
-            Ok(bytes) => match next_core.load_rom(&bytes) {
-                Ok(()) => {
+        if console == ConsoleKind::Ps1 {
+            self.launch_ps1(path);
+            return;
+        }
+        let loaded = fs::read(path)
+            .map_err(|error| format!("Erro ao ler '{}': {error}", path.display()))
+            .and_then(|bytes| {
+                // Libretro has one active instance. Reuse it when switching
+                // between GBA titles while compatibility mode is enabled.
+                if console == ConsoleKind::GameBoyAdvance && self.active_console == console
+                    && crate::mgba_library().is_some()
+                {
+                    self.core.load_rom(&bytes)?;
+                } else {
+                    let mut next_core: Box<dyn EmulatorCore> = match console {
+                        ConsoleKind::GameBoyDmg => Box::new(GameBoy::new()),
+                        ConsoleKind::GameBoyAdvance => crate::gba_core(true)?,
+                        ConsoleKind::Snes => Box::new(Snes::new()),
+                        ConsoleKind::N64 => Box::new(N64::default()),
+                        ConsoleKind::Ps1 => unreachable!("PS1 uses a dedicated window"),
+                    };
+                    next_core.load_rom(&bytes)?;
                     self.core = next_core;
-                    self.active_console = console;
-                    self.texture = None;
-                    self.rom_size_bytes = bytes.len();
-                    self.rom_path = Some(path.to_path_buf());
-                    self.selected_rom = Some(path.to_path_buf());
-                    self.rom_loaded = true;
-                    self.running = true;
-                    self.in_game = true;
-                    self.error_message = None;
-                    self.state_feedback = None;
-                    self.frame_accumulator = 0.0;
-                    self.fps_sample_time = 0.0;
-                    self.fps_sample_frames = 0;
-                    self.fps_estimate = 0.0;
-                    self.audio.configure_main_console(console == ConsoleKind::N64);
-                    self.config.add_recent_rom(path);
-                    self.refresh_library();
-                    self.last_tick = Instant::now();
                 }
-                Err(err) => {
-                    self.error_message = Some(err);
-                }
-            },
-            Err(err) => {
-                self.error_message = Some(format!("Erro ao ler '{}': {}", path.display(), err));
+                Ok(bytes.len())
+            });
+
+        match loaded {
+            Ok(size) => {
+                self.active_console = console;
+                self.texture = None;
+                self.rom_size_bytes = size;
+                self.rom_path = Some(path.to_path_buf());
+                self.selected_rom = Some(path.to_path_buf());
+                self.rom_loaded = true;
+                self.running = true;
+                self.in_game = true;
+                self.error_message = None;
+                self.state_feedback = None;
+                self.frame_accumulator = 0.0;
+                self.fps_sample_time = 0.0;
+                self.fps_sample_frames = 0;
+                self.fps_estimate = 0.0;
+                self.audio.configure_main_console(console == ConsoleKind::N64);
+                self.config.add_recent_rom(path);
+                self.refresh_library();
+                self.last_tick = Instant::now();
             }
+            Err(error) => self.error_message = Some(error),
         }
     }
 
@@ -432,8 +450,9 @@ impl EmuApp {
 
     fn open_rom_dialog(&mut self) {
         let mut dialog = rfd::FileDialog::new()
-            .add_filter("Jogos", &["gb", "sfc", "smc", "cue", "z64"])
+            .add_filter("Jogos", &["gb", "gba", "sfc", "smc", "cue", "z64"])
             .add_filter("Game Boy", &["gb"])
+            .add_filter("Game Boy Advance", &["gba"])
             .add_filter("Super Nintendo", &["sfc", "smc"])
             .add_filter("Nintendo 64", &["z64"])
             .add_filter("PlayStation", &["cue"]);
@@ -487,7 +506,7 @@ impl EmuApp {
         let frame_duration = match self.active_console {
             ConsoleKind::GameBoyDmg => DMG_FRAME_DURATION_SECS,
             ConsoleKind::Snes => NTSC_FRAME_DURATION_SECS,
-            ConsoleKind::N64 => self.core.frame_duration_secs(),
+            ConsoleKind::GameBoyAdvance | ConsoleKind::N64 => self.core.frame_duration_secs(),
             ConsoleKind::Ps1 => unreachable!("PS1 uses its own frame scheduler"),
         };
         const MAX_STEPS: u32 = 4;
@@ -578,7 +597,7 @@ impl EmuApp {
         let x = axis(Axis::LeftStickX);
         let y = axis(Axis::LeftStickY);
         let (a, b) = match self.active_console {
-            ConsoleKind::GameBoyDmg => (Button::South, Button::West),
+            ConsoleKind::GameBoyDmg | ConsoleKind::GameBoyAdvance => (Button::South, Button::West),
             ConsoleKind::Snes | ConsoleKind::Ps1 | ConsoleKind::N64 => (Button::East, Button::South),
         };
 
@@ -1021,6 +1040,9 @@ impl EmuApp {
                     .iter()
                     .filter(|e| e.console == ConsoleKind::GameBoyDmg)
                     .count();
+                let gba_count = self.library_roms.iter()
+                    .filter(|rom| rom.console == ConsoleKind::GameBoyAdvance)
+                    .count();
                 let snes_count = self
                     .library_roms
                     .iter()
@@ -1050,6 +1072,19 @@ impl EmuApp {
                     self.platform_filter == PlatformFilter::GameBoyDmg,
                 ) {
                     self.platform_filter = PlatformFilter::GameBoyDmg;
+                    self.active_tab = HubTab::Library;
+                }
+
+                if self.platform_button(
+                    ui,
+                    "pf_gba",
+                    "[GBA]",
+                    "Game Boy Advance",
+                    Some(&gba_count.to_string()),
+                    None,
+                    self.platform_filter == PlatformFilter::GameBoyAdvance,
+                ) {
+                    self.platform_filter = PlatformFilter::GameBoyAdvance;
                     self.active_tab = HubTab::Library;
                 }
 
@@ -1371,6 +1406,7 @@ impl EmuApp {
     fn draw_library_tab(&mut self, ui: &mut egui::Ui) {
         let roms = self.filtered_roms();
         let header_title = match self.platform_filter {
+            PlatformFilter::GameBoyAdvance => "Game Boy Advance",
             PlatformFilter::AllGames => "Biblioteca",
             PlatformFilter::GameBoyDmg => "Game Boy",
             PlatformFilter::Snes => "Super Nintendo",
@@ -2233,7 +2269,7 @@ fn load_or_capture_cover(ctx: &egui::Context, rom_path: &Path) -> Option<egui::T
     let mut core: Box<dyn EmulatorCore> = match console {
         ConsoleKind::GameBoyDmg => Box::new(GameBoy::new()),
         ConsoleKind::Snes => Box::new(Snes::new()),
-        ConsoleKind::Ps1 | ConsoleKind::N64 => return None,
+        ConsoleKind::GameBoyAdvance | ConsoleKind::Ps1 | ConsoleKind::N64 => return None,
     };
     let rom_bytes = fs::read(rom_path).ok()?;
     core.load_rom(&rom_bytes).ok()?;

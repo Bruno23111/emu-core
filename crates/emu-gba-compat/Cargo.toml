@@ -1,0 +1,9 @@
+[package]
+name = "emu-gba-compat"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+emu-core = { path = "../emu-core" }
+libloading = "0.8"
+tempfile = "3"

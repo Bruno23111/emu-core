@@ -16,6 +16,7 @@ use std::sync::Arc;
 use eframe::egui;
 use emu_core::{EmulatorCore, RGBA_BYTES_PER_PIXEL};
 use emu_gb::GameBoy;
+use emu_gba::GameBoyAdvance;
 use emu_n64::N64;
 use emu_snes::Snes;
 
@@ -127,6 +128,25 @@ fn load_window_icon() -> Option<egui::IconData> {
     })
 }
 
+const MGBA_LIBRARY_ENV: &str = "EMU_GBA_MGBA_CORE";
+
+fn mgba_library() -> Option<PathBuf> {
+    env::var_os(MGBA_LIBRARY_ENV).map(PathBuf::from).or_else(|| {
+        let local_core = PathBuf::from("target/gba-compat/mgba_libretro.so");
+        local_core.is_file().then_some(local_core)
+    })
+}
+
+fn gba_core(persistent: bool) -> Result<Box<dyn EmulatorCore>, String> {
+    match mgba_library() {
+        Some(library) => emu_gba_compat::Mgba::open(
+            &library,
+            persistent.then(|| PathBuf::from("save-states")),
+        ).map(|core| Box::new(core) as Box<dyn EmulatorCore>),
+        None => Ok(Box::new(GameBoyAdvance::default())),
+    }
+}
+
 fn run_headless(rom_path: &PathBuf, frames: u64, dump_ppm: Option<&str>) {
     let rom_bytes = match fs::read(rom_path) {
         Ok(bytes) => bytes,
@@ -139,6 +159,14 @@ fn run_headless(rom_path: &PathBuf, frames: u64, dump_ppm: Option<&str>) {
     let extension = rom_path.extension().and_then(|ext| ext.to_str()).unwrap_or_default();
     let mut core: Box<dyn EmulatorCore> = if extension.eq_ignore_ascii_case("z64") {
         Box::new(N64::default())
+    } else if extension.eq_ignore_ascii_case("gba") {
+        match gba_core(false) {
+            Ok(core) => core,
+            Err(error) => {
+                eprintln!("{error}");
+                process::exit(1);
+            }
+        }
     } else if extension.eq_ignore_ascii_case("sfc") || extension.eq_ignore_ascii_case("smc") {
         Box::new(Snes::new())
     } else {

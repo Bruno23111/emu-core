@@ -495,6 +495,7 @@ fn draw_box_art(
     let art = painter.with_clip_rect(inside);
     let (accent, background) = match rom.console {
         ConsoleKind::GameBoyDmg => (Color32::from_rgb(167, 185, 108), Color32::from_rgb(34, 47, 36)),
+        ConsoleKind::GameBoyAdvance => (Color32::from_rgb(189, 168, 245), Color32::from_rgb(43, 33, 64)),
         ConsoleKind::Snes => (ACCENT_LIGHT, Color32::from_rgb(52, 34, 51)),
         ConsoleKind::Ps1 => (Color32::from_rgb(128, 193, 245), Color32::from_rgb(30, 42, 59)),
         ConsoleKind::N64 => (Color32::from_rgb(119, 218, 145), Color32::from_rgb(26, 57, 41)),

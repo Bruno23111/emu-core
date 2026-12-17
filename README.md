@@ -26,12 +26,14 @@ Na raiz do repositório:
 cargo run --release -p emu-frontend
 ```
 
-Clique em **Pasta** e selecione a pasta principal da sua coleção. O aplicativo procura arquivos `.gb`, `.sfc`, `.smc`, `.cue` e `.z64` também nas subpastas. Use **Abrir ROM…** para selecionar um jogo individual.
+Clique em **Pasta** e selecione a pasta principal da sua coleção. O aplicativo procura arquivos `.gb`, `.gba`, `.sfc`, `.smc`, `.cue` e `.z64` também nas subpastas. Use **Abrir ROM…** para selecionar um jogo individual.
 
 ```text
 Emulacao/
 ├── Game Boy/
 │   └── jogo.gb
+├── Game Boy Advance/
+│   └── jogo.gba
 ├── SNES/
 │   └── jogo.sfc
 └── PS1/
@@ -41,6 +43,10 @@ Emulacao/
         ├── jogo.cue
         └── jogo.bin
 ```
+
+### Game Boy Advance
+
+O [núcleo GBA](crates/emu-gba/README.md) inclui uma ROM interativa para testes de vídeo e controles. O frontend também oferece um modo de compatibilidade opcional com mGBA Libretro para jogos comerciais como Pokémon Emerald.
 
 ### PlayStation
 
@@ -77,6 +83,7 @@ Use **F5** para salvar e **F8** para carregar, ou abra o menu **Estado** durante
 | --- | --- |
 | [emu-core](crates/emu-core/) | Contrato comum de emulação para os núcleos de cartucho, incluindo vídeo e controles. |
 | [emu-gb](crates/emu-gb/) | Game Boy clássico (DMG), com CPU LR35902, renderização por linha, áudio de quatro canais e cartuchos ROM-only, MBC1 e MBC3. |
+| [emu-gba](crates/emu-gba/) | Game Boy Advance experimental, com instruções ARM e vídeo bitmap em modo 3. |
 | [emu-snes](crates/emu-snes/) | Super Nintendo, com CPU 65C816, vídeo, áudio e estados salvos. |
 | [emu-ps1](crates/emu-ps1/) | Núcleo autoral de PlayStation, com CPU MIPS, GTE, GPU, SPU, leitor de CD e controle digital. |
 | [emu-n64](crates/emu-n64/) | Núcleo experimental de Nintendo 64 com CPU VR4300, RSP, RDP, saída via VI e controle Joybus. |

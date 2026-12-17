@@ -3,6 +3,8 @@ resolver = "2"
 members = [
     "crates/emu-core",
     "crates/emu-gb",
+    "crates/emu-gba",
+    "crates/emu-gba-compat",
     "crates/emu-snes",
     "crates/emu-ps1",
     "crates/emu-n64",

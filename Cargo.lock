@@ -1129,6 +1129,8 @@ dependencies = [
  "eframe",
  "emu-core",
  "emu-gb",
+ "emu-gba",
+ "emu-gba-compat",
  "emu-n64",
  "emu-ps1",
  "emu-snes",
@@ -1146,6 +1148,22 @@ dependencies = [
  "emu-core",
  "serde",
  "toml",
+]
+
+[[package]]
+name = "emu-gba"
+version = "0.1.0"
+dependencies = [
+ "emu-core",
+]
+
+[[package]]
+name = "emu-gba-compat"
+version = "0.1.0"
+dependencies = [
+ "emu-core",
+ "libloading",
+ "tempfile",
 ]
 
 [[package]]

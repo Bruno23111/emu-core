@@ -6,6 +6,8 @@ edition = "2021"
 [dependencies]
 emu-core = { path = "../emu-core" }
 emu-gb = { path = "../emu-gb" }
+emu-gba = { path = "../emu-gba" }
+emu-gba-compat = { path = "../emu-gba-compat" }
 emu-snes = { path = "../emu-snes" }
 emu-ps1 = { path = "../emu-ps1" }
 emu-n64 = { path = "../emu-n64" }
