@@ -129,12 +129,28 @@ fn load_window_icon() -> Option<egui::IconData> {
 }
 
 const MGBA_LIBRARY_ENV: &str = "EMU_GBA_MGBA_CORE";
+const MGBA_LIBRARY_FILE: &str = "mgba_libretro.so";
 
 fn mgba_library() -> Option<PathBuf> {
-    env::var_os(MGBA_LIBRARY_ENV).map(PathBuf::from).or_else(|| {
-        let local_core = PathBuf::from("target/gba-compat/mgba_libretro.so");
-        local_core.is_file().then_some(local_core)
-    })
+    if let Some(path) = env::var_os(MGBA_LIBRARY_ENV) {
+        return Some(PathBuf::from(path));
+    }
+
+    if let Ok(executable) = env::current_exe() {
+        let packaged_core = executable.with_file_name(MGBA_LIBRARY_FILE);
+        if packaged_core.is_file() {
+            return Some(packaged_core);
+        }
+        if let Some(target_dir) = executable.ancestors().nth(2) {
+            let built_core = target_dir.join("gba-compat").join(MGBA_LIBRARY_FILE);
+            if built_core.is_file() {
+                return Some(built_core);
+            }
+        }
+    }
+
+    let local_core = PathBuf::from("target/gba-compat").join(MGBA_LIBRARY_FILE);
+    local_core.is_file().then_some(local_core)
 }
 
 fn gba_core(persistent: bool) -> Result<Box<dyn EmulatorCore>, String> {

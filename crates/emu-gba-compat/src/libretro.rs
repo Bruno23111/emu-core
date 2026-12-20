@@ -65,6 +65,9 @@ pub struct Api {
     unload: unsafe extern "C" fn(),
     reset: unsafe extern "C" fn(),
     run: unsafe extern "C" fn(),
+    serialize_size: unsafe extern "C" fn() -> usize,
+    serialize: unsafe extern "C" fn(*mut c_void, usize) -> bool,
+    unserialize: unsafe extern "C" fn(*const c_void, usize) -> bool,
     av_info: unsafe extern "C" fn(*mut AvInfo),
     memory_data: unsafe extern "C" fn(u32) -> *mut u8,
     memory_size: unsafe extern "C" fn(u32) -> usize,
@@ -112,6 +115,9 @@ impl Api {
                 unload: symbol(&library, "retro_unload_game")?,
                 reset: symbol(&library, "retro_reset")?,
                 run: symbol(&library, "retro_run")?,
+                serialize_size: symbol(&library, "retro_serialize_size")?,
+                serialize: symbol(&library, "retro_serialize")?,
+                unserialize: symbol(&library, "retro_unserialize")?,
                 av_info: symbol(&library, "retro_get_system_av_info")?,
                 memory_data: symbol(&library, "retro_get_memory_data")?,
                 memory_size: symbol(&library, "retro_get_memory_size")?,
@@ -156,6 +162,26 @@ impl Api {
 
     pub fn run(&self, frontend: &mut Frontend) {
         frontend.with_callbacks(|| unsafe { (self.run)() });
+    }
+
+    pub fn save_state(&self, frontend: &mut Frontend) -> Result<Vec<u8>, String> {
+        frontend.with_callbacks(|| {
+            let size = unsafe { (self.serialize_size)() };
+            if !(1..=super::MAX_CORE_STATE_BYTES).contains(&size) {
+                return Err("mGBA: tamanho de estado inválido.".into());
+            }
+            let mut bytes = vec![0; size];
+            if !unsafe { (self.serialize)(bytes.as_mut_ptr().cast(), size) } {
+                return Err("mGBA: não foi possível salvar o estado.".into());
+            }
+            Ok(bytes)
+        })
+    }
+
+    pub fn load_state(&self, frontend: &mut Frontend, bytes: &[u8]) -> bool {
+        frontend.with_callbacks(|| unsafe {
+            (self.unserialize)(bytes.as_ptr().cast(), bytes.len())
+        })
     }
 
     pub fn reset(&self, frontend: &mut Frontend) {

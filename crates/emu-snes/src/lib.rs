@@ -102,7 +102,7 @@ impl EmulatorCore for Snes {
         self.rom_id
     }
 
-    fn save_state(&self) -> Result<Vec<u8>, String> {
+    fn save_state(&mut self) -> Result<Vec<u8>, String> {
         self.encode_state()
     }
 

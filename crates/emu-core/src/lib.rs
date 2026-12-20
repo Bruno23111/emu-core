@@ -68,7 +68,7 @@ pub trait EmulatorCore {
         None
     }
 
-    fn save_state(&self) -> Result<Vec<u8>, String> {
+    fn save_state(&mut self) -> Result<Vec<u8>, String> {
         Err("Este núcleo não oferece estados salvos.".into())
     }
 

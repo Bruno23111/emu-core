@@ -90,7 +90,7 @@ impl EmulatorCore for GameBoy {
     }
 
     fn save_state_id(&self) -> Option<u64> { self.rom_id }
-    fn save_state(&self) -> Result<Vec<u8>, String> { self.encode_state() }
+    fn save_state(&mut self) -> Result<Vec<u8>, String> { self.encode_state() }
     fn load_state(&mut self, bytes: &[u8]) -> Result<(), String> { self.restore_state(bytes) }
 
     fn take_serial_output(&mut self) -> Vec<u8> {

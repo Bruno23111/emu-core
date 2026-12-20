@@ -13,11 +13,15 @@ use libretro::{Api, Frontend, HEIGHT, WIDTH};
 
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 const MAX_SAVE_BYTES: usize = 128 * 1024;
+const MAX_CORE_STATE_BYTES: usize = 4 * 1024 * 1024;
+const STATE_MAGIC: &[u8; 8] = b"EMUGBA01";
+const FRAME_BYTES: usize = WIDTH * HEIGHT * emu_core::RGBA_BYTES_PER_PIXEL;
 
 pub struct Mgba {
     api: Api,
     frontend: Frontend,
     loaded: bool,
+    rom_id: Option<u64>,
     save_directory: Option<PathBuf>,
     save_path: Option<PathBuf>,
     saved_bytes: Vec<u8>,
@@ -43,6 +47,7 @@ impl Mgba {
             api,
             frontend,
             loaded: false,
+            rom_id: None,
             save_directory,
             save_path: None,
             saved_bytes: Vec::new(),
@@ -100,12 +105,11 @@ impl EmulatorCore for Mgba {
         if self.loaded {
             self.disk_save().map_err(|error| format!("mGBA: erro ao gravar o save: {error}"))?;
         }
-        let save_path = self.save_directory.as_ref().map(|directory| {
-            let hash = rom.iter().fold(0xcbf2_9ce4_8422_2325u64, |hash, &byte| {
-                (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
-            });
-            directory.join(format!("gba-{hash:016x}.sav"))
+        let rom_id = rom.iter().fold(0xcbf2_9ce4_8422_2325u64, |hash, &byte| {
+            (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
         });
+        let save_path = self.save_directory.as_ref()
+            .map(|directory| directory.join(format!("gba-{rom_id:016x}.sav")));
         let saved_bytes = match &save_path {
             Some(path) => match fs::File::open(path) {
                 Ok(file) => {
@@ -129,6 +133,7 @@ impl EmulatorCore for Mgba {
         }
         self.frontend.clear_game();
         self.loaded = self.api.load(&mut self.frontend, rom);
+        self.rom_id = self.loaded.then_some(rom_id);
         if !self.loaded {
             self.error = Some("mGBA: não foi possível carregar a ROM.".into());
             return Err(self.error.clone().unwrap());
@@ -171,6 +176,43 @@ impl EmulatorCore for Mgba {
 
     fn framebuffer_rgba(&self) -> &[u8] {
         &self.frontend.video
+    }
+
+    fn save_state_id(&self) -> Option<u64> {
+        self.rom_id.map(|id| id ^ u64::from_le_bytes(*STATE_MAGIC))
+    }
+
+    fn save_state(&mut self) -> Result<Vec<u8>, String> {
+        let id = self.rom_id.ok_or("mGBA: nenhum cartucho carregado.")?;
+        let state = self.api.save_state(&mut self.frontend)?;
+        let mut bytes = Vec::with_capacity(20 + FRAME_BYTES + state.len());
+        bytes.extend_from_slice(STATE_MAGIC);
+        bytes.extend_from_slice(&id.to_le_bytes());
+        bytes.extend_from_slice(&(state.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(&self.frontend.video);
+        bytes.extend_from_slice(&state);
+        Ok(bytes)
+    }
+
+    fn load_state(&mut self, bytes: &[u8]) -> Result<(), String> {
+        let id = self.rom_id.ok_or("mGBA: nenhum cartucho carregado.")?;
+        let bytes = bytes.strip_prefix(STATE_MAGIC).ok_or("mGBA: formato de estado inválido.")?;
+        let bytes = bytes.strip_prefix(id.to_le_bytes().as_slice())
+            .ok_or("mGBA: o estado não pertence a este cartucho.")?;
+        let (size, bytes) = bytes.split_first_chunk::<4>().ok_or("mGBA: estado incompleto.")?;
+        let (frame, state) = bytes.split_at_checked(FRAME_BYTES).ok_or("mGBA: estado incompleto.")?;
+        if state.len() != u32::from_le_bytes(*size) as usize
+            || !(1..=MAX_CORE_STATE_BYTES).contains(&state.len())
+        {
+            return Err("mGBA: tamanho de estado inválido.".into());
+        }
+        if !self.api.load_state(&mut self.frontend, state) {
+            return Err("mGBA: estado inválido ou incompatível.".into());
+        }
+        self.frontend.clear_game();
+        self.frontend.video.copy_from_slice(frame);
+        self.error = None;
+        Ok(())
     }
 
     fn set_joypad(&mut self, state: JoypadState) {

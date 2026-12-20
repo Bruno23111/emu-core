@@ -43,6 +43,8 @@ fn pokemon_emerald_reaches_menu() {
     let [r, g, b] = pixel(&menu, 0, 159);
     assert!((130..=150).contains(&r) && (135..=155).contains(&g) && b > 245);
     assert!(pixel(&menu, 30, 20).into_iter().all(|value| value > 245));
+    let state_id = gba.save_state_id().unwrap();
+    let menu_state = gba.save_state().unwrap();
 
     gba.set_joypad(JoypadState { a: true, ..JoypadState::default() });
     advance(&mut gba, 4);
@@ -64,4 +66,19 @@ fn pokemon_emerald_reaches_menu() {
             fs::write(directory.join(name), ppm).unwrap();
         }
     }
+
+    assert!(gba.load_state(&menu_state[..menu_state.len() - 1]).is_err());
+    drop(gba);
+
+    let mut gba = Mgba::open(&library, None).unwrap();
+    gba.load_rom(&rom).unwrap();
+    assert_eq!(gba.save_state_id(), Some(state_id));
+    gba.load_state(&menu_state).unwrap();
+    assert_eq!(gba.framebuffer_rgba(), menu);
+    gba.set_joypad(JoypadState { a: true, ..JoypadState::default() });
+    advance(&mut gba, 4);
+    gba.set_joypad(JoypadState::default());
+    advance(&mut gba, 520);
+    assert_ne!(gba.framebuffer_rgba(), menu);
+    assert_eq!(gba.runtime_error(), None);
 }

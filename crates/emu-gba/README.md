@@ -24,7 +24,7 @@ cargo run -p emu-frontend -- /tmp/gba-controles.gba
 
 ## Modo de compatibilidade com mGBA
 
-O frontend pode carregar um módulo mGBA Libretro indicado em `EMU_GBA_MGBA_CORE`. O modo oferece vídeo, áudio, controles e saves de cartucho sem precisar de uma BIOS externa. A biblioteca precisa ser um módulo mGBA Libretro de confiança. Sem a variável, arquivos `.gba` usam o núcleo experimental deste projeto.
+O frontend pode carregar um módulo mGBA Libretro indicado em `EMU_GBA_MGBA_CORE`. O modo oferece vídeo, áudio, controles e saves de cartucho sem precisar de uma BIOS externa. A biblioteca precisa ser um módulo mGBA Libretro de confiança. Sem a variável, o frontend procura `mgba_libretro.so` junto ao executável, no diretório `gba-compat` ao lado do perfil de compilação (como `target/gba-compat`) e em `target/gba-compat` a partir do diretório de trabalho. Se nenhum módulo for encontrado, arquivos `.gba` usam o núcleo experimental.
 
 Com o módulo compilado em `target/gba-compat/mgba_libretro.so`, execute na raiz do workspace:
 
@@ -33,7 +33,7 @@ EMU_GBA_MGBA_CORE="$PWD/target/gba-compat/mgba_libretro.so" \
   cargo run -p emu-frontend
 ```
 
-Selecione **Pokémon Emerald** na biblioteca e use **Enter** para Start. Em modo gráfico, os saves do jogo são gravados em `save-states/gba-*.sav`.
+Selecione **Pokémon Emerald** na biblioteca e use **Enter** para Start. Em modo gráfico, os saves internos do jogo são gravados em `save-states/gba-*.sav`. Para salvar o ponto atual da emulação, use **F5**. Para retomar, use **F8**. O menu **Estado** oferece os mesmos comandos. Há um estado por ROM, gravado em `save-states/*.state`.
 
 Para reconstruir o módulo no Linux, compile o alvo `mgba_libretro` de uma cópia da [versão 0.10.5 do mGBA](https://github.com/mgba-emu/mgba/tree/0.10.5). Os comandos abaixo assumem que o código-fonte foi salvo em `/tmp/mgba`.
 
